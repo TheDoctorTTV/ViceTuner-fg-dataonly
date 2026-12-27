@@ -14,7 +14,10 @@
  *     +0xa0: f32 inv_out_w, inv_out_h, half_out_w, half_out_h
  *     +0xb0: u32 hud_br_x, hud_br_y, ret_x0, ret_y0
  *     +0xd8: u32 depth history offsets from desc_table_va: this frame (write), previous (read),
- *            half floats. The splat buffer of fg_carry_main follows 16 MB after the first half.
+ *            half floats. The splat buffer of fg_carry_main follows 16 MB after the first half,
+ *            the motion fg_save_main keeps 32 MB after it.
+ *     +0x94: with fg_save_main: offset of the game's own motion and depth T#, 0 = nothing to save.
+ *            The T# at +0x60 and +0xe0 are then what it saved one frame earlier.
  *     +0xcc: shader flags, see fg_shader_flags()
  *   s2     = workgroup_id_x
  *   s3     = workgroup_id_y
@@ -170,6 +173,8 @@ fg_blend_main:
     v_mov_b32 v15, v20                  /* preserve exact center depth(p) in v15 */
     /* Keep this frame's depth for the next one. Output pixels outnumber texels, so every
      * texel gets written; pixels that share one write the same value. */
+    s_bitcmp1_b32 s41, 22               /* with carried motion fg_save_main does it */
+    s_cbranch_scc1 .Lhist_saved
     s_cmp_eq_u32 s72, 0
     s_cbranch_scc1 .Lhist_saved
     v_mad_u32_u24 v8, v11, s36, v10
@@ -1636,6 +1641,44 @@ fg_blend_main:
     s_endpgm
 
 /* ---- Extra passes for data-only mode, run before the main one on the motion grid ---- */
+
+/* Runs last. By now the game's motion and depth already belong to the next frame, so they are
+ * kept until that frame's turn: motion as it is, depth as half float. */
+.org 0x1b00                          /* FG_SAVE_PGM */
+fg_save_main:
+    s_load_dword s72, s[0:1], 0xd8 glc dlc
+    s_load_dword s40, s[0:1], 0x94 glc dlc
+    s_load_dwordx2 s[36:37], s[0:1], 0x80 glc dlc
+    s_waitcnt lgkmcnt(0)
+    s_cmp_eq_u32 s40, 0
+    s_cbranch_scc1 .Lsave_end
+    s_add_u32 s4, s0, s40
+    s_addc_u32 s5, s1, 0
+    s_load_dwordx8 s[8:15],  s[4:5], 0x00 glc dlc
+    s_load_dwordx8 s[16:23], s[4:5], 0x20 glc dlc
+    s_lshl_b32 s2, s2, 3
+    s_lshl_b32 s3, s3, 3
+    v_add_nc_u32 v2, s2, v0
+    v_add_nc_u32 v3, s3, v1
+    s_and_b32 s74, s72, 0x7fffff
+    s_add_u32 s74, s74, 0x2000000
+    s_waitcnt lgkmcnt(0)
+    image_load v[4:5], v[2:3], s[8:15]  dmask:0x3 dim:SQ_RSRC_IMG_2D glc dlc
+    image_load v6,     v[2:3], s[16:23] dmask:0x1 dim:SQ_RSRC_IMG_2D glc dlc
+    s_waitcnt vmcnt(0)
+    v_cvt_pkrtz_f16_f32 v4, v4, v5      /* exact: it was RG16F */
+    v_cvt_f16_f32 v6, v6
+    v_mad_u32_u24 v7, v3, s36, v2
+    v_lshl_add_u32 v8, v7, 1, s72
+    v_lshl_add_u32 v7, v7, 2, s74
+    v_cmp_gt_u32_e64 s[24:25], s36, v2
+    v_cmp_gt_u32_e64 s[26:27], s37, v3
+    s_and_b64 exec, s[24:25], s[26:27]
+    global_store_dword v7, v4, s[0:1]
+    global_store_short v8, v6, s[0:1]
+    s_waitcnt_vscnt null, 0
+.Lsave_end:
+    s_endpgm
 
 /* Empties the splat buffer. */
 .org 0x1c00                          /* FG_CLEAR_PGM */

@@ -60,7 +60,7 @@ extern int vt_bridge_pause120_active(void);
 static inline int vt_bridge_pause120_active(void) { return 0; }
 #endif
 
-#define TOOL_VERSION "2.4.3b-fg9"
+#define TOOL_VERSION "2.4.3b-fg11"
 
 /* Process name shown by payload managers (PLDMGR lists names ending in .elf;
  * kernel keeps at most 19 chars). */
@@ -77,7 +77,7 @@ static inline int vt_bridge_pause120_active(void) { return 0; }
 #define DATA_FG_DETECT_MS  6000u
 #define DATA_FG_LAUNCH_MS  20000u  /* from the game showing up to all hooks being set */
 #define DATA_FG_SETFLIP_MS 3000u   /* the game links SetFlip a little after the rest */
-/* Left behind by a data-only session: the 64 MB have to be reserved at the next launch
+/* Left behind by a data-only session: the 80 MB have to be reserved at the next launch
  * before the kind of copy can be known. */
 #define DATA_FG_MARK       LOG_DIR "/data_only"
 
@@ -1892,7 +1892,7 @@ static void data_fg_hold(void) {
 }
 #endif
 
-/* Data-only Frame Generation needs 64 MB kept free from the first moment of a launch, before
+/* Data-only Frame Generation needs 80 MB kept free from the first moment of a launch, before
  * the kind of copy is known: go by what the last session was. */
 static int wants_data_fg(void) {
 #ifndef HOST_TEST

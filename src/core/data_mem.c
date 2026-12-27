@@ -1,4 +1,4 @@
-/* data_mem.c -- Leaves 64 MB of graphics memory unclaimed (see data_mem.h). */
+/* data_mem.c -- Leaves 80 MB of graphics memory unclaimed (see data_mem.h). */
 #include "data_mem.h"
 #include "build_profile.h"
 #include "patch_data.h"

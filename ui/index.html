@@ -335,7 +335,7 @@ const VIS_PRESETS=[
   {id:15,n:'Emerald Cinema',d:'Cool emerald-green film tint &amp; deep shadows',c:'#22c55e'}
 ];
 const XOM_MSG='Requires FSELF/dump (retail XOM)';
-const DATA_FG_TXT={'0':'OFF','1':'Starting','2':'Installed, no frames yet','3':'ON','-1':'Setup failed (see log)','-2':'Too late at launch','-3':'No 64 MB (relaunch GTA)','-4':'Buffers refused','-5':'Setup froze'};
+const DATA_FG_TXT={'0':'OFF','1':'Starting','2':'Installed, no frames yet','3':'ON','-1':'Setup failed (see log)','-2':'Too late at launch','-3':'No memory (relaunch GTA)','-4':'Buffers refused','-5':'Setup froze'};
 const dataFgTxt=v=>DATA_FG_TXT[String(v||0)]||'?';
 const QUICK_CFG=[
   {k:'fg',l:'Frame Generation',s:'Enable before launch (64 MB pool); pause/resume live once active',t:'sw',live:1,dis:()=>state.xom_mode&&state.is_pro?XOM_MSG:''},

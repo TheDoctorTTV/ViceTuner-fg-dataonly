@@ -39,7 +39,7 @@ enum data_fg_state {
     DATA_FG_ACTIVE  = 3,   /* generated frames are being shown */
     DATA_FG_SETUP   = -1,  /* could not be put in; undone */
     DATA_FG_MISSED  = -2,  /* the game had already registered its display buffers */
-    DATA_FG_NO_MEM  = -3,  /* no 64 MB: not reserved at launch, or the game refused it */
+    DATA_FG_NO_MEM  = -3,  /* no 80 MB: not reserved at launch, or the game refused it */
     DATA_FG_BUFFERS = -4,  /* the display buffers were not accepted */
     DATA_FG_STUCK   = -5   /* a step never came back; not tried again until the payload restarts */
 };
@@ -87,5 +87,12 @@ int data_fg_in_game(void);
 
 /* 1 when all hooks are set, SetFlip included: the game links that one a little later. */
 int data_fg_complete(void);
+
+/* For data_probe.c. The import table as last read; a slot is changed only if it holds `from`. */
+#define DATA_FG_IMPORTS 2048u   /* 16 KB from got_start_rva: every import in both builds */
+int      data_fg_read_imports(uint32_t pid, uint64_t base);
+uint64_t data_fg_import_at(unsigned i);
+uint64_t data_fg_import_slot(uint64_t base, uint64_t fn);
+int      data_fg_swap_import(uint32_t pid, uint64_t slot, uint64_t from, uint64_t to);
 
 #endif /* VT_DATA_FG_H */

@@ -52,7 +52,8 @@
 
 /* Depth history (data-only mode): buf[3]'s 32 MB hold the depth of the last two real frames
  * instead of a picture, so Smooth/MOTION 2x then draw into buf[2] only. Never with 3x.
- *   +0 MB, +8 MB: depth as half floats, one frame each;  +16 MB: splat buffer, u32 per texel */
+ *   +0 MB, +8 MB: depth as half floats, one frame each;  +16 MB: splat buffer, u32 per texel
+ *   +32 MB: motion, RG16F (data-only mode's buffer is 80 MB, not 64) */
 #define FG_PP_DEPTH_HISTORY    (1u << 27)
 #define FG_HIST_BYTES          0x00800000u /* one frame, up to 4 M texels */
 
@@ -63,6 +64,21 @@
 #define FG_PP_CARRY            (1u << 28)
 #define FG_CLEAR_PGM           0x1c00u     /* in shader_code; .org in fg_blend.s */
 #define FG_CARRY_PGM           0x1d00u
+
+/* The game's motion and depth already belong to frame N+1 when the passes for N run: it draws
+ * them right after picture N, in the same submit. So with carried motion a last pass saves them,
+ * and the passes read what was saved one frame earlier, as linear textures. */
+#define FG_SAVE_PGM            0x1b00u
+#define FG_SAVED_MOTION_OFF    0x02000000u /* from FG_BUF3_OFF */
+#define FG_TD_MOTION_LINEAR    0x9000022cu /* T# word 3 */
+#define FG_TD_DEPTH_LINEAR     0x90000204u
+/* Motion was complete 4 to 8 ms after the picture in every frame measured. */
+#define FG_MOTION_READY_US     9000u
+#ifdef FG_DATA_ONLY
+#define FG_BUF_BYTES           0x05000000u
+#else
+#define FG_BUF_BYTES           0x04000000u
+#endif
 
 struct fg_rt_ctrl {
     uint32_t fg_paused;        /* +0x00: 0 = active, 1 = paused live (no restart) */

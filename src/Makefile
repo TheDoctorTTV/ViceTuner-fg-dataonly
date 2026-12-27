@@ -17,7 +17,7 @@ TOOL_VERSION := $(shell sed -n 's/^\#define TOOL_VERSION "\(.*\)"/\1/p' gtavi-un
 ELF := ViceTuner_v$(TOOL_VERSION).elf
 
 CFLAGS := -Wall -Wextra -Werror -Os -I. -Icore -Ifg -Ilfc -Ivt
-CORE_SRCS := gtavi-unlockfps.c core/build_profile.c core/ps5_sys.c core/ptwalk.c core/data_mem.c core/data_fg.c core/force120_host.c core/heap_patch.c fg/fg_host.c lfc/lfc_host.c
+CORE_SRCS := gtavi-unlockfps.c core/build_profile.c core/ps5_sys.c core/ptwalk.c core/data_mem.c core/data_fg.c core/data_probe.c core/force120_host.c core/heap_patch.c fg/fg_host.c lfc/lfc_host.c
 VT_SRCS := vt/vt_bridge.c vt/vt_config.c vt/vt_web.c vt/vt_timecycle.c vt/vt_camera.c vt/vt_antidowngrade.c vt/vt_mediatile.c
 VT_LIBS := -lSceIpmi -lSceAppInstUtil -lSceUserService -lSceSystemService -lSceVideoOut -lSceRegMgr
 FG_CFLAGS := -Oz -fPIE -ffreestanding -fno-stack-protector -fomit-frame-pointer \
@@ -38,6 +38,18 @@ fg_runtime_blob.h: fg/fg_runtime.c fg/fg_runtime.h fg/fg_sched.h fg/fg_runtime.l
 	  od -An -tx1 -v fg_runtime.bin | awk '{ for (i=1; i<=NF; i++) printf "0x%s,", $$i; printf "\n"; }'; \
 	  echo '};'; } > $@
 	rm -f fg_runtime.o fg_runtime.elf fg_runtime.bin
+
+# The same runtime for data-only mode, with what only that mode has. It gets a page of its own.
+fg_data_runtime_blob.h: fg/fg_runtime.c fg/fg_runtime.h fg/fg_sched.h fg/fg_runtime.ld offsets.h
+	$(CC) $(FG_CFLAGS) -DFG_DATA_ONLY -c fg/fg_runtime.c -o fg_data_runtime.o
+	$(LD) -T fg/fg_runtime.ld --build-id=none -o fg_data_runtime.elf fg_data_runtime.o
+	$(OBJCOPY) -O binary -j .text fg_data_runtime.elf fg_data_runtime.bin
+	@sz=$$(wc -c < fg_data_runtime.bin | tr -d ' '); echo "FG_DATA_RUNTIME_BLOB size: $$sz / 12288 B"; test $$sz -le 12288
+	{ echo '/* Auto-generated from fg/fg_runtime.c (FG_DATA_ONLY) */'; \
+	  echo 'static const uint8_t FG_DATA_RUNTIME_BLOB[] = {'; \
+	  od -An -tx1 -v fg_data_runtime.bin | awk '{ for (i=1; i<=NF; i++) printf "0x%s,", $$i; printf "\n"; }'; \
+	  echo '};'; } > $@
+	rm -f fg_data_runtime.o fg_data_runtime.elf fg_data_runtime.bin
 
 lfc_runtime_blob.h: lfc/lfc_runtime.c lfc/lfc_runtime.h lfc/lfc_sched.h fg/fg_runtime.ld fg/fg_runtime.h offsets.h
 	$(CC) $(FG_CFLAGS) -c lfc/lfc_runtime.c -o lfc_runtime.o
@@ -71,13 +83,13 @@ vt_icon_data.h: ../assets/icon0.png
 	  od -An -tx1 -v ../assets/icon0.png | awk '{ for (i=1; i<=NF; i++) printf "0x%s,", $$i; printf "\n"; }'; \
 	  echo '};'; } > $@
 
-gtavi: fg_runtime_blob.h lfc_runtime_blob.h fg_shader_blob.h vt_ui_blob.h vt_icon_data.h
+gtavi: fg_runtime_blob.h fg_data_runtime_blob.h lfc_runtime_blob.h fg_shader_blob.h vt_ui_blob.h vt_icon_data.h
 	$(CC) $(CFLAGS) -o "$(ELF)" $(CORE_SRCS) $(VT_SRCS) $(VT_LIBS)
 
 send: gtavi
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) "$(ELF)"
 
 clean:
-	rm -f "$(ELF)" gtavi-unlockfps.elf fg_runtime.o fg_runtime.elf fg_runtime.bin fg_runtime_blob.h fg_blend.o fg_blend.bin fg_shader_blob.h vt_ui_blob.h vt_icon_data.h lfc_runtime.o lfc_runtime.elf lfc_runtime.bin lfc_runtime_blob.h
+	rm -f "$(ELF)" gtavi-unlockfps.elf fg_runtime.o fg_runtime.elf fg_runtime.bin fg_runtime_blob.h fg_data_runtime.o fg_data_runtime.elf fg_data_runtime.bin fg_data_runtime_blob.h fg_blend.o fg_blend.bin fg_shader_blob.h vt_ui_blob.h vt_icon_data.h lfc_runtime.o lfc_runtime.elf lfc_runtime.bin lfc_runtime_blob.h
 
 .PHONY: all gtavi send clean

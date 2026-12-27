@@ -300,16 +300,23 @@ int proc_set_map_prot(uint32_t pid, uint64_t addr, uint32_t len, int prot) {
 #endif
 }
 
-uint64_t proc_libkernel_sym(uint32_t pid, const char *name) {
+uint64_t proc_libkernel_sym(uint32_t pid, const char *name) { return proc_sym(pid, "libkernel", name); }
+
+uint64_t proc_sym(uint32_t pid, const char *lib, const char *name) {
 #ifndef HOST_TEST
-    uint32_t h = 0;
-    if (kernel_dynlib_handle((pid_t)pid, "libkernel.sprx", &h) || !h)
-        return 0;
-    return (uint64_t)kernel_dynlib_dlsym((pid_t)pid, h, name);
+    static const char *const ends[] = { ".sprx", ".prx" };
+    unsigned i;
+    for (i = 0; i < 2u; i++) {
+        char file[64];
+        uint32_t h = 0;
+        snprintf(file, sizeof(file), "%s%s", lib, ends[i]);
+        if (!kernel_dynlib_handle((pid_t)pid, file, &h) && h)
+            return (uint64_t)kernel_dynlib_dlsym((pid_t)pid, h, name);
+    }
 #else
-    (void)pid; (void)name;
-    return 0;
+    (void)pid; (void)lib; (void)name;
 #endif
+    return 0;
 }
 
 int proc_alive(uint32_t pid) {

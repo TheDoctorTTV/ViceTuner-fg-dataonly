@@ -1,15 +1,15 @@
-/* data_mem.h -- Leaves 64 MB of graphics memory unclaimed, for data-only mode.
+/* data_mem.h -- Leaves 80 MB of graphics memory unclaimed, for data-only mode.
  *
  * GTA claims all direct memory at launch: a main pool, a render heap, and heap #2, whose
  * size per console model is a plain number in a read-only data table (the same entry the
- * normal mode raises for higher resolutions). Making that entry 64 MB smaller before the
- * game reads it should leave 64 MB free for Frame Generation. Off by default. */
+ * normal mode raises for higher resolutions). Making that entry 80 MB smaller before the
+ * game reads it should leave 80 MB free for Frame Generation. Off by default. */
 #ifndef VT_DATA_MEM_H
 #define VT_DATA_MEM_H
 
 #include <stdint.h>
 
-#define DATA_MEM_BYTES 0x04000000ull
+#define DATA_MEM_BYTES 0x05000000ull /* FG_BUF_BYTES of the data-only runtime */
 
 enum data_mem_state {
     DATA_MEM_OFF     = 0,

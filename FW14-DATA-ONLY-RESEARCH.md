@@ -139,7 +139,7 @@ lost again. In a hurry: §6.8 has the newest finding and the next step.
 
 ### 6.1 How it runs without patching game code
 
-The generator's code lives in the **generator's own memory** (a 64 MB graphics
+The generator's code lives in the **generator's own memory** (a 80 MB graphics
 block GTA hands it, plus stub pages), never in GTA's `.text`. It is reached purely
 by **redirecting data pointers** — GTA's import-table entries and the upscaler
 vtable slots — to the generator's functions. Every redirect is an ordinary
@@ -147,7 +147,7 @@ vtable slots — to the generator's functions. Every redirect is an ordinary
 the whole present path.
 
 **Where the code lives and how it becomes executable** (`src/core/data_fg.c`). The code
-does *not* run from the 64 MB block; that holds the frame buffers and scratch data. It
+does *not* run from the 80 MB block; that holds the frame buffers and scratch data. It
 runs from an unused 16 KB page of GTA's own `.bss`, with its function table in the page
 before it:
 
@@ -159,7 +159,7 @@ before it:
 4. Put the import slots and the `rw-` protection back. The pages stay executable.
 5. Install the real hooks. Never read the code page again (§5).
 
-The 64 MB is freed by shrinking one entry in GTA's heap table the moment the process
+The 80 MB is freed by shrinking one entry in GTA's heap table the moment the process
 appears (`src/core/data_mem.c`). That is before the kind of copy is known, so it goes by
 whether the *last* session was data-only: the first launch ever has to be repeated once.
 
@@ -167,7 +167,7 @@ whether the *last* session was data-only: the first launch ever has to be repeat
 
 - GTA registers its two display buffers once, early in launch. The generator must be
   hooked into that pass so it can add its **two extra 4K buffers** for generated
-  frames and claim its **64 MB**.
+  frames and claim its **80 MB**.
 - A set of display / graphics-driver calls are redirected so the generator sees
   every frame and can submit GPU work.
 - The **flip-rate** hook (confirmed working — GTA called it).
@@ -208,7 +208,7 @@ is worth rebuilding before guessing at timing again.
    calls into erased memory → crash. Fix: hook only *after* the wipe.
 2. **A page GTA touched while it was executable stays executable**, and the §4 guard
    then refuses to write there. The `SetFlip` address the generator must read is
-   stored in the generator's **64 MB graphics memory** (never made executable), not
+   stored in the generator's **80 MB graphics memory** (never made executable), not
    on a page that may have flipped to executable. The safety check stays exactly as
    strict; the data moves instead.
 3. **Our own hook blocked the `SetFlip` lookup.** The retry re-ran a check that
@@ -460,10 +460,9 @@ dropped because they flickered fast between stock and the chosen look. **Anythin
 that changes the whole picture every frame must be checked for a strobing pattern
 before it is presented** — generated frames included.
 
-### 6.8 Motion and depth are one frame ahead of the picture (found in fg9)
+### 6.8 Motion and depth are one frame ahead of the picture (found in fg9, measured in fg10, fixed in fg11)
 
-The most important open finding. It comes from a recording only; nothing measured it on the
-console yet.
+The most important finding about the picture. First seen in a recording of fg9:
 
 While driving past a lamp post, the generated frame should show it halfway between the real
 frames before and after it. Instead the lamp stays where the *newer* frame has it, and a
@@ -481,19 +480,56 @@ near railing in the same recording shows the same. So the splat buffer places th
 correctly for frames N and N+1, while the picture is from N-1 and N: **the velocity and depth
 textures already hold frame N+1 when the passes run.**
 
-- It has probably been so since fg1. In a steady turn N and N+1 move alike, so it mostly
-  works there. With near objects passing by it does not. Many of the ghosts fixed one by one
-  in §6.6 may come from this.
-- Not known is why. `fg_hook_submit_dcb` holds back the next `sceAgcDriverSubmitDcb` until the
-  passes are done (`fg_done_head`), and the log counts one such call per frame. A guess: part
-  of the next frame reaches the GPU through another libSceAgcDriver function that is not
-  hooked. Another: the descriptors are copied for the wrong frame.
+It has been so since fg1. In a steady turn N and N+1 move alike, so it mostly works there. With
+near objects passing by it does not. Many of the ghosts fixed one by one in §6.6 may come from
+this.
 
-**Next step (`fg10`), measure first:** log which libSceAgcDriver submit functions the game
-imports, whether the velocity and depth descriptors change between frames, and whether their
-contents change while the passes run. Then fix the cause. Keeping our own copy of velocity and
-depth instead would need about 66 MB, and only 32 MB are free. Retune the rules of §6.6
-afterwards: some of them only exist because of this.
+**What fg10 measured.** `src/core/data_probe.c` watched the game from outside, about once per
+millisecond, in nine runs of 0.6 s. Typical times after a submit:
+
+| Time | What happens |
+| --- | --- |
+| 0 ms | GTA submits. One submit holds the end of frame N *and* the start of frame N+1. |
+| 14 ms | Picture N is finished, and the label our runtime waits for is written. |
+| 14 ms | The depth texture is overwritten with frame N+1's, sometimes just before the label. |
+| 15 to 21 ms | The motion texture is overwritten with N+1's, in two steps. The last one came 4 to 8 ms after the label. |
+| 29 ms | Our passes start. With a depth history there is only `buf[2]` to draw into, so they wait until it has left the screen. |
+| 33 ms | The passes are done, and the next submit goes out. |
+
+- Holding back the next submit therefore never helped: the damage is done by the current one.
+- No other way around the hook. Besides `sceAgcDriverSubmitDcb`, GTA imports only
+  `sceAgcDriverSubmitAcb` (compute, about 8 per frame) and `sceAgcSuspendPoint` (1 per frame).
+- One depth texture and one motion texture, always at the same address.
+- Starting earlier would not be enough, as depth goes almost at once.
+- The probe also saved strips of the textures, but GTA's motion and depth are stored compressed,
+  so they could not be laid over the pictures. Only the times are proof, not the content.
+
+**`2.4.3b-fg11`: use the data one frame later (not run yet).** When the passes for N run, motion
+and depth of N+1 are complete. A fourth dispatch, `fg_save_main`, saves them, and the passes read
+what was saved one frame earlier:
+
+- *Order* in the command buffer: clear, carry, blend, save. So the save can write over the oldest
+  data. No extra latency.
+- *Depth* goes into the history as before, now under its real frame number: the blend reads N and
+  N-1, then N+1 replaces N-1. *Motion* needs one new buffer, 15 MB at +32 MB behind the history.
+- The blend and carry shaders did not change. The runtime gives them linear textures that point
+  at the saved copy instead of GTA's own.
+- *80 MB instead of 64* are now taken from heap #2 at launch (2718 to 2638 MB).
+- *Wait.* The passes start 9 ms after the label at the earliest, so motion of N+1 is complete.
+  Normally the wait for `buf[2]` is longer anyway. In a heavy hitch it may still be too early,
+  then one generated frame gets older motion.
+- *First frame,* or after a skipped one: nothing saved, so GTA's live textures are used once.
+- *Classic Method* still behaves as in fg8, one frame ahead. That makes it a direct comparison.
+- *Two runtimes.* `fg_runtime.c` is now built twice. The data-only one (`FG_DATA_ONLY`) has a page
+  of its own and up to 12288 bytes. The normal one is smaller again (9025 of 9216).
+- The log says `motion 2560x1440 (saved, of the same frame)` when it works.
+
+Simulated with textures one frame ahead, as on the console (wrong pixels per 1000, average of 26
+scenes full of near and fast objects): MOTION 2x 184.5 with fg9, 13.5 with fg11. Smooth 2x 180.6
+and 7.2. fg11 gives exactly what fg9 gave with textures of the right frame.
+
+The measuring code is still there but switched off (`MEASURE` in `data_fg.c`). Delete it and
+`data_probe.*` before a pull request. Then see which rules of §6.6 are still needed.
 
 ### 6.9 How the shader is tested without the console
 
@@ -501,8 +537,8 @@ A small Python/numpy interpreter ran the text of `fg_blend.s` for every pixel of
 (poles, signs, fences, a perspective road with a car shadow, UI on top), with exact motion and
 depth, and counted pixels that differ from the true in-between picture. It reproduced the car
 shadow fault and the speckled shadow edge seen on the console, and both fixes held there. It is
-not in this repository. Two limits: it assumed motion and depth of the right frame, so it could
-not show §6.8, and early scenes had no noise, which hid the speckles.
+not in this repository. Two limits: until fg11 it assumed motion and depth of the right frame, so
+it could not show §6.8, and early scenes had no noise, which hid the speckles.
 
 The other tool is comparing frames of a 60 FPS recording: every second one is generated.
 
@@ -530,7 +566,8 @@ data-only session starts, which then accepts the hooked upscaler slot and holds 
 
 - Tested on one console only (see the top). Base PS5 only.
 - The very first launch has to be repeated once (§6.1).
-- Next: §6.8. After that the leftovers in §6.6.
+- `2.4.3b-fg10` was fg9 plus the measuring of §6.8. `2.4.3b-fg11` has the fix, not run yet.
+- Next: see what is left of the ghosts, then the leftovers in §6.6.
 
 ### Building and releasing
 

@@ -204,6 +204,35 @@ static inline void emit_fg_cb(uint32_t *cb, const uint32_t *tpl, uint64_t sh_va,
     *(uint64_t *)(void *)(cb2 + 20) = f_va;
     cb2[22] = seq;
 }
+#ifdef FG_DATA_ONLY
+/* Keeps width and height, points the rest at our own copy. */
+static FG_NOINLINE void linear_tsharp(uint32_t *t, uint64_t va, uint32_t format, uint32_t w3) {
+    t[0] = (uint32_t)(va >> 8);
+    t[1] = (t[1] & 0xc0000000u) | (format << 20) | (uint32_t)(va >> 40);
+    t[2] &= 0x0fffcfffu;
+    t[3] = w3;
+    t[4] = 0u;
+    t[5] = 0x00700000u;
+    t[6] = 0u;
+    t[7] = 0u;
+}
+/* One more dispatch between the blend [60..64] and the RELEASE_MEM [65..72]. Its shader ends at
+ * once where there is nothing to save. Without the carry passes the commands stay as they were.
+ * Returns the dwords added. */
+static FG_NOINLINE uint32_t add_save_pass(uint32_t *cb, uint64_t sh_va) {
+    uint32_t *p = cb + 65;
+    if (cb[FG_PM4_CARRY_AT] != 0xc0017602u)
+        return 0u;
+    copydw(cb + 75, p, 8u);
+    p[0] = 0xc0004600u; /* wait for the blend */
+    p[1] = 0x00000407u;
+    p[2] = 0xc0017602u; /* COMPUTE_PGM_LO */
+    p[3] = 0x0000020cu;
+    p[4] = (uint32_t)(sh_va >> 8) + (FG_SAVE_PGM >> 8);
+    copydw(p + 5, cb + FG_PM4_CARRY_AT + 3u, 5u); /* the same grid as the clear pass */
+    return 10u;
+}
+#endif
 static FG_NOINLINE uint64_t sleep_until(const struct fg_rt_syms *s, uint64_t target,
                                         const volatile uint32_t *abort_flag) {
     uint64_t now;
@@ -343,12 +372,23 @@ static FG_NOINLINE void pace_smooth_slot(const struct fg_rt_syms *s, struct fg_r
     int64_t fg_arg = (sarg > 0) ? (sarg - 1) : 0;
     int mid_ok = 0, two_ok = 0;
     uint32_t pp_on = (ctrl->pp_flags & 0x3ffu) != 0u;
-    uint32_t dst_b = (!do_3x && !(ctrl->pp_flags & (FG_PP_DEPTH_HISTORY | 0x3ffu))) ? (qh & 1u) : 0u;
+#ifdef FG_DATA_ONLY
+    uint32_t dst_b = 0u; /* buf[3] holds the depth history */
+#else
+    uint32_t dst_b = (!do_3x && !(ctrl->pp_flags & 0x3ffu)) ? (qh & 1u) : 0u;
+#endif
     if (!ctrl->fg_paused && fmode_cfg >= 1u &&
         !__atomic_load_n(&sched->held_flush, __ATOMIC_ACQUIRE) && is_reg(c)) {
         if (!gpu_ready) {
             note_skip(c, sched, SKIP_FENCE);
         } else {
+#ifdef FG_DATA_ONLY
+            /* The save pass needs the next frame's motion complete. Normally the wait for buf[2]
+             * to leave the screen is longer than this. */
+            if (gpu_ready == 2)
+                sleep_until(s, ((fn_proc_time_us_t)(uintptr_t)s->fn_proc_time_us)() + FG_MOTION_READY_US,
+                            &sched->held_flush);
+#endif
             /* Render BOTH FG1 and (in 3x) FG2 BEFORE releasing fg_done_head or flipping
              * FG1 so prev=swap[sbuf^1] and G-buffer vel/depth stay 100% pure Frame N. */
             mid_ok = run_fg_pass(s, sched, sbuf, (do_3x ? 2u : 1u) | (dst_b << 3), 1);
@@ -632,18 +672,36 @@ static FG_NOINLINE uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, stru
          * from desc_va; 0 = none. The older half counts only if it is the frame just before. */
         d[22] = 0u;
         d[23] = 0u;
+#ifdef FG_DATA_ONLY
         if (dep_ok && (pp & FG_PP_DEPTH_HISTORY) && vel_w * vel_h <= FG_HIST_BYTES / 2u) {
             uint32_t *hist = (uint32_t *)(uintptr_t)(scratch_va + FG_HIST_OFF);
             uint32_t frame = __atomic_load_n(&sched->held_head, __ATOMIC_RELAXED);
             uint32_t size = (vel_w << 16) | vel_h;
             uint32_t off = (uint32_t)(c->fg_buf_va + FG_BUF3_OFF - desc_va);
             uint32_t half = (frame & 1u) * FG_HIST_BYTES;
-            d[22] = off + half;
-            if (hist[0] == size && hist[1] + 1u == frame)
-                d[23] = off + (half ^ FG_HIST_BYTES);
+            if ((pp & FG_PP_CARRY) && (vel_w & 127u) == 0u) { /* else a linear texture has gaps */
+                /* saved: how many passes in a row saved, up to the one that saved this frame */
+                uint32_t saved = (hist[0] == size && hist[1] == frame) ? hist[2] : 0u;
+                uint64_t store = c->fg_buf_va + FG_BUF3_OFF;
+                d[5] = (uint32_t)((uintptr_t)vel_td - desc_va);
+                d[22] = off + (half ^ FG_HIST_BYTES); /* the next frame goes over the previous one */
+                if (saved) {
+                    linear_tsharp(dt + 24, store + FG_SAVED_MOTION_OFF, 0x1du, FG_TD_MOTION_LINEAR);
+                    linear_tsharp(d + 24, store + half, 0x0du, FG_TD_DEPTH_LINEAR);
+                    if (saved > 1u)
+                        d[23] = d[22];
+                }
+                hist[1] = frame + 1u;
+                hist[2] = saved + 1u;
+            } else {
+                d[22] = off + half;
+                if (hist[0] == size && hist[1] + 1u == frame)
+                    d[23] = off + (half ^ FG_HIST_BYTES);
+                hist[1] = frame;
+            }
             hist[0] = size;
-            hist[1] = frame;
         }
+#endif
     }
     uint64_t cb_va = scratch_va + FG_CB0_OFF + ((uint64_t)(seq & 1u) << 12);
     emit_fg_cb((uint32_t *)(uintptr_t)cb_va, s->pm4_init, scratch_va + FG_SHADER_OFF, desc_va,
@@ -651,7 +709,11 @@ static FG_NOINLINE uint32_t dispatch_fg_compute(const struct fg_rt_syms *s, stru
     __asm__ volatile("sfence" ::: "memory");
     struct agc_submit_info info;
     info.cmd_va = cb_va;
+#ifdef FG_DATA_ONLY
+    info.num_dwords = 73u + add_save_pass((uint32_t *)(uintptr_t)cb_va, scratch_va + FG_SHADER_OFF);
+#else
     info.num_dwords = 73u;
+#endif
     info.flags = 0u;
     c->gpu_rc1 = ((fn_agc_compute_t)(uintptr_t)s->fn_agc_compute)(0x48u, &info);
     if (c->gpu_rc1 == 0) {
@@ -768,7 +830,7 @@ static FG_NOINLINE void init_fg_dmem(const struct fg_rt_syms *s, struct fg_rt_ct
     int64_t phys = 0;
     void *va = 0;
     uint64_t dmem_sz = ((fn_dmem_size_t)(uintptr_t)s->fn_dmem_size)();
-    uint32_t buf_sz = 0x04000000u;
+    uint32_t buf_sz = FG_BUF_BYTES;
     c->fg_alloc_rc = ((fn_alloc_dmem_t)(uintptr_t)s->fn_alloc_dmem)(0, (int64_t)dmem_sz, buf_sz, 0x200000u, 3, &phys);
     if (c->fg_alloc_rc == 0) {
         __atomic_fetch_or(&c->reg_state, 2u, __ATOMIC_RELAXED);

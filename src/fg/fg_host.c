@@ -409,6 +409,7 @@ FG_HOST_TESTABLE int prx_text_mdbg_readable(uint32_t pid, uint64_t start, uint64
 #include <sys/user.h>
 #include <ps5/kernel.h>
 #include "fg_runtime_blob.h"
+#include "fg_data_runtime_blob.h"
 #include "fg_shader_blob.h"
 
 uint64_t sceKernelGetTscFrequency(void);
@@ -811,9 +812,9 @@ int fg_build_syms(uint32_t pid, uint64_t base, uint32_t output_res, struct fg_rt
     return fg_syms_rest(pid, base, syms);
 }
 
-const uint8_t *fg_runtime_blob(size_t *len) {
-    *len = sizeof(FG_RUNTIME_BLOB);
-    return FG_RUNTIME_BLOB;
+const uint8_t *fg_data_runtime_blob(size_t *len) {
+    *len = sizeof(FG_DATA_RUNTIME_BLOB);
+    return FG_DATA_RUNTIME_BLOB;
 }
 
 int install_fg_runtime(uint32_t pid, uint64_t base, int *frozen, int *already, uint32_t output_res) {

@@ -36,6 +36,8 @@ int  proc_set_map_prot(uint32_t pid, uint64_t addr, uint32_t len, int prot);
 int  proc_alive(uint32_t pid);
 /* Address of a libkernel function in the game, 0 = not found. */
 uint64_t proc_libkernel_sym(uint32_t pid, const char *name);
+/* The same for any library the game has loaded, named without its .sprx or .prx. */
+uint64_t proc_sym(uint32_t pid, const char *lib, const char *name);
 /* Stops (1) or resumes (0) the game. Returns 0 on success. */
 int  proc_pause(uint32_t pid, int stop);
 /* Writes plain read-only data (r--, never executable): refuses anything else. */

@@ -1,6 +1,7 @@
 /* data_fg.c -- Frame Generation for data-only mode (see data_fg.h). */
 #include "data_fg.h"
 #include "build_profile.h"
+#include "data_probe.h"
 #include "fg_host.h"
 #include "fg_runtime.h"
 #include "fg_sched.h"
@@ -21,7 +22,9 @@
 #define STUB_LEN      64u
 #define STUBS_MAX     6u
 #define SYMS_OFF      0x100u
-#define SLOTS         2048u     /* 16 KB from got_start_rva: every import in both builds */
+#define PROBE_OFF     0x3200u   /* data_probe.c's stubs, behind them */
+#define MEASURE       0         /* 1 = data_probe.c measures again, as in fg10 */
+#define SLOTS         DATA_FG_IMPORTS
 #define INSTALL_MS    15000u
 #define SYMS_TRIES    20u
 #define WARM_TRIES    2000u     /* x 1 ms */
@@ -40,6 +43,8 @@ _Static_assert(FG_ENTRY_TAA2U_EXEC == DATA_FG_EXEC_OFF, "data_fg_exec_va() retur
 /* The runtime looks this far in front of its table for the 120 Hz symbols: must be zero there. */
 _Static_assert(SYMS_OFF >= FG_RT_SYMS_RVA - FORCE120_SYM_RVA, "120 Hz table");
 _Static_assert(SYMS_OFF + sizeof(struct fg_rt_syms) <= PAGE, "table page");
+_Static_assert(STUBS_OFF + STUBS_MAX * STUB_LEN <= PROBE_OFF, "stubs overlap");
+_Static_assert(PROBE_OFF + DATA_PROBE_STUBS * DATA_PROBE_STUB_LEN <= PAGE, "code page");
 
 struct hook { uint64_t slot, from, to; };
 
@@ -47,6 +52,7 @@ static struct {
     enum data_fg_state st;
     int in_game;            /* the hooks are set */
     int adopt;              /* look for a runtime an earlier payload left in the game */
+    int installed;          /* this payload put the runtime in, so the stubs of data_probe.c too */
     unsigned long until, next_ms, last_ms, summary_ms;
     unsigned syms_tries, late_tries;
     int setflip_ok, reg_seen;
@@ -83,6 +89,7 @@ static uint8_t g_page[PAGE], g_code[PAGE];
 
 void data_fg_begin(int want, int fresh_launch, int memory_ok) {
     memset(&g, 0, sizeof(g));
+    data_probe_begin();
     g.adopt = !fresh_launch;
     if (!want || !fresh_launch)
         return;
@@ -91,7 +98,7 @@ void data_fg_begin(int want, int fresh_launch, int memory_ok) {
         return;
     }
     if (!memory_ok) {
-        logmsg("WARN", "data_fg: the 64 MB were not reserved at this launch; Frame Generation stays off");
+        logmsg("WARN", "data_fg: the 80 MB were not reserved at this launch; Frame Generation stays off");
         g.st = DATA_FG_NO_MEM;
         return;
     }
@@ -229,6 +236,15 @@ static uint64_t find_import(uint64_t base, uint64_t fn) {
     return 0;
 }
 
+int data_fg_read_imports(uint32_t pid, uint64_t base) { return read_got(pid, base); }
+uint64_t data_fg_import_at(unsigned i) { return i < SLOTS ? g_got[i] : 0u; }
+uint64_t data_fg_import_slot(uint64_t base, uint64_t fn) { return find_import(base, fn); }
+
+int data_fg_swap_import(uint32_t pid, uint64_t slot, uint64_t from, uint64_t to) {
+    struct hook h = { slot, from, to };
+    return swap_slots(pid, &h, 1u);
+}
+
 static int page_is_zero(uint32_t pid, uint64_t va) {
     unsigned i;
     memset(g_page, 0xa5, PAGE);
@@ -278,7 +294,7 @@ static int make_code(uint64_t base, struct hook hot[STUBS_MAX], unsigned *hot_n)
     uint32_t rets[BLOB_MAX / SUBPAGE], off;
     unsigned n = 0, i;
     size_t len = 0;
-    const uint8_t *blob = fg_runtime_blob(&len);
+    const uint8_t *blob = fg_data_runtime_blob(&len);
     if (!blob || !len || len > BLOB_MAX)
         return 0;
     memset(g_code, 0, PAGE);
@@ -301,6 +317,9 @@ static int make_code(uint64_t base, struct hook hot[STUBS_MAX], unsigned *hot_n)
             continue;
         hot[(*hot_n)++] = h;
     }
+    if (MEASURE)
+        data_probe_make_stubs(g_code + PROBE_OFF, base + vt_profile_get()->fg_rt_ctx_rva +
+                              offsetof(struct fg_rt_ctx, fg_buf_va));
     return *hot_n != 0;
 }
 
@@ -506,6 +525,7 @@ static void install_steps(uint32_t pid, uint64_t base) {
     }
     g.st = DATA_FG_HOOKED;
     g.in_game = 1;
+    g.installed = 1;
     g.look_done = 1;
     logmsg("OK", "data_fg: Frame Generation is in the game (%s%s)", g_look.fg_mode == 3u ? "MOTION 2x" : "Smooth 2x",
            (g_look.pp_flags >> 26) & 1u ? ", Enhanced HUD" : "");
@@ -621,20 +641,22 @@ static void push_look(uint32_t pid, uint64_t base) {
 
 static void summary(uint32_t pid, const struct fg_rt_ctx *c) {
     struct fg_pace_ctl sc;
-    uint32_t vel[2] = { 0u, 0u }, hist[2] = { 0u, 0u }; /* what the shader was last given */
+    uint32_t vel[2] = { 0u, 0u }, hist[2] = { 0u, 0u }, td3 = 0u; /* what the shader was last given */
     memset(&sc, 0, sizeof(sc));
     if (c->fg_buf_va) {
         uint64_t scratch = c->fg_buf_va + FG_SCRATCH_OFF;
         proc_read(pid, scratch + FG_SCHED_OFF, (uint8_t *)&sc, sizeof(sc));
         proc_read(pid, scratch + FG_DESC0_OFF + 0x80u, (uint8_t *)vel, sizeof(vel));
         proc_read(pid, scratch + FG_DESC0_OFF + 0xd8u, (uint8_t *)hist, sizeof(hist));
+        proc_read(pid, scratch + FG_DESC0_OFF + 0x6cu, (uint8_t *)&td3, sizeof(td3));
     }
     logmsg("INFO", "data_fg: %.1f FPS rendered, %u generated, %u skipped (fence %u, gap %u, late %u, queue %u, rc %u), "
            "%ux%u, state 0x%x", (double)g.s.fps, c->fg_flip_cnt, c->fg_skip_cnt, sc.skip_fence, sc.skip_gap,
            sc.skip_late, sc.skip_pend, sc.skip_rc, c->swap_w, c->swap_h, c->reg_state);
     logmsg("INFO", "data_fg: rate %d, thread 0x%x, gpu 0x%x, setflip %u, submits %u, frame %u us",
            c->game_flip_rate, (unsigned)c->pace_thr_rc, (unsigned)c->gpu_rc1, sc.sf_calls, sc.dcb_calls, c->avg_dt_us);
-    logmsg("INFO", "data_fg: motion %ux%u, depth history %s, method %s", vel[0], vel[1],
+    logmsg("INFO", "data_fg: motion %ux%u (%s), depth history %s, method %s", vel[0], vel[1],
+           td3 == FG_TD_MOTION_LINEAR ? "saved, of the same frame" : "live, one frame ahead",
            hist[1] ? "in use" : hist[0] ? "saved, not used by this frame" : "off",
            g_look.pp_flags & FG_PP_CARRY ? "carried motion" : "classic");
 }
@@ -687,7 +709,7 @@ static void watch(uint32_t pid, uint64_t base, unsigned long now) {
 
     if (g.st != was) {
         static const char *const why[3] = { "the game registered its display buffers too early",
-                                            "the game has no 64 MB for it", "the display buffers were refused" };
+                                            "the game has no 80 MB for it", "the display buffers were refused" };
         if (g.st <= DATA_FG_MISSED && g.st >= DATA_FG_BUFFERS)
             logmsg("WARN", "data_fg: %s (alloc 0x%x, map 0x%x, register 0x%x, state 0x%x)", why[-(int)g.st - 2],
                    (unsigned)c.fg_alloc_rc, (unsigned)c.fg_map_rc, (unsigned)c.fg_buf_rc, c.reg_state);
@@ -698,6 +720,11 @@ static void watch(uint32_t pid, uint64_t base, unsigned long now) {
     } else if (g.summary_ms && now >= g.summary_ms) {
         g.summary_ms = now + SUMMARY_MS;
         summary(pid, &c);
+    }
+    if (MEASURE && g.st == DATA_FG_ACTIVE && g.installed && g.setflip_ok) {
+        const struct data_probe_target t = { pid, base, base + vt_profile_get()->fg_rt_ctx_rva,
+                                             code_page(base) + PROBE_OFF, g_syms.fn_submit_dcb };
+        data_probe_tick(&t, now);
     }
 }
 
