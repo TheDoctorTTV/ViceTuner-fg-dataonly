@@ -23,6 +23,8 @@
 #define FG_ENTRY_PAD_READ        0x38u
 #define FG_ENTRY_SUBMIT_DCB      0x40u
 #define FG_ENTRY_DCB_SET_FLIP    0x48u
+#define FG_ENTRY_UI_WAIT         0x50u  /* the data-only runtime alone has these two */
+#define FG_ENTRY_UI_RELEASE      0x58u
 
 /* FG_RT_BASE_MAGIC is embedded as a 64-bit immediate (movabsq) in fg_runtime.c
  * and lfc_runtime.c and patched by the host to eboot.bin's 64-bit map base
@@ -74,6 +76,30 @@
 #define FG_TD_DEPTH_LINEAR     0x90000204u
 /* Motion was complete 4 to 8 ms after the picture in every frame measured. */
 #define FG_MOTION_READY_US     9000u
+
+/* The end of a GTA frame, all in its main command buffer (FW14-DATA-ONLY-RESEARCH.md, 6.10):
+ *   DcbWaitUntilSafeForRendering, the finished scene goes into the display buffer,
+ *   CbReleaseMem (a barrier),     the UI goes on top of it,
+ *   CbReleaseMem (a barrier),     SetFlip.
+ * When asked to, the runtime puts a dispatch of its own in front of each of the two barriers. */
+#define FG_UI_PGM              0x1900u     /* in shader_code */
+#define FG_UI_OFF              0x6000ull   /* struct fg_ui, from FG_SCRATCH_OFF */
+#define FG_UI_DESC_OFF         0x7000ull   /* 4 x 256 B: what fg_ui_main reads, [step][buffer] */
+#define FG_UI_LABEL_OFF        0x7400ull   /* 4 x 64 B: written by the GPU: [step] ready, [2 + step] done */
+#define FG_UI_DW               66u         /* the commands of one dispatch */
+struct fg_ui {
+    uint64_t fn_wait, fn_release, fn_nop;  /* the real functions; set before the hooks go in */
+    uint64_t dcb;              /* GTA's command buffer, while arm is 2 */
+    uint32_t arm;              /* the host sets 1; 2 = in this frame; 3 = both are in */
+    uint32_t step;             /* barriers seen */
+    uint32_t buf;              /* the display buffer GTA waited for, and ... */
+    uint32_t flip;             /* ... the one it then showed; ~0 = not yet */
+    uint32_t nop[2];           /* first dword of what sceAgcCbNop gave us */
+    uint64_t from[2];          /* where GTA called the barriers from */
+    uint32_t cmd[2][2][FG_UI_DW]; /* [step][buffer] */
+};
+_Static_assert(FG_UI_OFF + sizeof(struct fg_ui) <= FG_UI_DESC_OFF, "fg_ui");
+
 #ifdef FG_DATA_ONLY
 #define FG_BUF_BYTES           0x05000000u
 #else

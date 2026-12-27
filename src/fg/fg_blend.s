@@ -1986,6 +1986,46 @@ fg_blend_main:
     s_endpgm
 
 .ifdef FG_DATA_ONLY
+/* Runs inside GTA's own command buffer, just before and just after it puts the UI on the picture
+ * (fg_ui_release() in fg_runtime.c). Keeps the brightness of every second pixel of every second
+ * line, one byte each: 1920 x 1056, from line 48 on, one thread for four of them.
+ *   s[0:1]: +0x00 T# of the display buffer, +0x20 u64 where to store */
+.org 0x1900                          /* FG_UI_PGM */
+fg_ui_main:
+    s_load_dwordx8 s[4:11],  s[0:1], 0x00 glc dlc
+    s_load_dwordx2 s[12:13], s[0:1], 0x20 glc dlc
+    s_lshl_b32 s2, s2, 3
+    s_lshl_b32 s3, s3, 3
+    s_mov_b32 s14, 0x42987d71           /* 255 * 0.299 */
+    s_mov_b32 s15, 0x4315af5c           /* 255 * 0.587 */
+    s_mov_b32 s16, 0x41e88f5c           /* 255 * 0.114 */
+    v_add_nc_u32 v2, s2, v0
+    v_add_nc_u32 v3, s3, v1
+    v_mov_b32 v4, 0x1e0                 /* 480 dwords in a line */
+    v_mad_u32_u24 v4, v3, v4, v2
+    v_lshlrev_b32 v4, 2, v4
+    v_lshlrev_b32 v5, 3, v2
+    v_add_nc_u32 v6, 24, v3
+    v_lshlrev_b32 v6, 1, v6
+    v_mov_b32 v10, 0
+    s_waitcnt lgkmcnt(0)
+.irp shift, 0, 8, 16, 24
+    image_load v[7:9], v[5:6], s[4:11] dmask:0x7 dim:SQ_RSRC_IMG_2D glc dlc
+    s_waitcnt vmcnt(0)
+    v_mul_f32 v7, s14, v7
+    v_mul_f32 v8, s15, v8
+    v_mul_f32 v9, s16, v9
+    v_add_f32 v7, v7, v8
+    v_add_f32 v7, v7, v9
+    v_add_f32 v7, 0.5, v7
+    v_cvt_u32_f32 v7, v7
+    v_lshl_or_b32 v10, v7, \shift, v10
+    v_add_nc_u32 v5, 2, v5
+.endr
+    global_store_dword v4, v10, s[12:13]
+    s_waitcnt_vscnt null, 0
+    s_endpgm
+
 /* ---- Extra passes for data-only mode, on the motion grid ---- */
 
 /* Runs last. By now the game's motion and depth already belong to the next frame, so they are

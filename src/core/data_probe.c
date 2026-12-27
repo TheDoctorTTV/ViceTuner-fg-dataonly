@@ -1,13 +1,12 @@
 /* data_probe.c -- see data_probe.h.
  *
- * The import slots of the graphics library's command functions are pointed at stubs for about a
- * third of a second. Each stub notes which function was called, from where, and where in which
- * command buffer the game stood, then goes on to the real function. Then the game is stopped
- * while the generator's passes run, and the command memory those calls went to is saved. */
+ * Two import slots of GTA are pointed at the runtime for a moment: the wait for a free display
+ * buffer, which comes once at the end of a frame, and the barrier. The runtime puts one dispatch
+ * in front of each of the two barriers that follow the wait, see fg_ui_release(). The results
+ * stay where they are until the next capture, so the game never has to stop for them. */
 #include "data_probe.h"
 #include "data_fg.h"
 #include "fg_runtime.h"
-#include "fg_sched.h"
 #include "proc_io.h"
 #include "ps5_sys.h"
 
@@ -15,344 +14,236 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 
 #define FIRST_MS      20000u    /* after the first generated frame: loading is over */
-#define EVERY_MS      30000u
-#define RECORDINGS    3u
-#define RECORD_US     300000u
-#define STOP_TRIES    8u
-#define CHUNK         0x4000u   /* one page, and more than mdbg was ever asked for at once */
-#define PAGES_MAX     1400u     /* 22 MB */
-#define HASH          4096u
+#define EVERY_MS      15000u
+#define CAPTURES      8u
+#define TRIES         16u
+#define POLLS         500u      /* x 2 ms */
+#define CHUNK         0x4000u
 
-/* The recording: free room behind the saved motion, see fg_runtime.h. */
-#define RING_OFF      0x04e80000u
-#define RING_CALLS    0x8000u
-#define RING_TARGETS  0x40u
-#define RING_FIRST    0x400u
-struct call { uint32_t fn, thread; uint64_t dcb, from, cursor; };
-_Static_assert(sizeof(struct call) == 32u, "the stubs count on it");
-_Static_assert(RING_TARGETS + DATA_PROBE_FUNCS * 8u <= RING_FIRST, "targets");
-_Static_assert(RING_OFF >= FG_BUF3_OFF + FG_SAVED_MOTION_OFF + 2560u * 1440u * 4u, "over the saved motion");
-/* FG_BUF_BYTES of the data-only runtime */
-_Static_assert(RING_OFF + RING_FIRST + RING_CALLS * 32u <= 0x05000000u, "beyond the buffer");
-
-/* Everything in libSceAgc that writes commands, without its sceAgc. All take the buffer first. */
-static const char *const NAMES[] = {
-    "AcbAcquireMem", "AcbAtomicGds", "AcbAtomicMem", "AcbCondExec", "AcbCopyData",
-    "AcbDispatchIndirect", "AcbDmaData", "AcbEventWrite", "AcbInitializeDefaultHardwareState",
-    "AcbJump", "AcbMemSemaphore", "AcbPopMarker", "AcbPrimeUtcl2", "AcbPushMarker",
-    "AcbResetQueue", "AcbRewind", "AcbSetFlip", "AcbSetMarker", "AcbSetWorkloadComplete",
-    "AcbSetWorkloadStreamInactive", "AcbSetWorkloadsActive", "AcbWaitRegMem",
-    "AcbWaitUntilSafeForRendering", "AcbWriteData", "CbBranch", "CbCondWrite", "CbDispatch",
-    "CbMemSemaphore", "CbNop", "CbReleaseMem", "CbSetShRegisterRangeDirect",
-    "CbSetShRegistersDirect", "CbSetUcRegisterRangeDirect", "CbSetUcRegistersDirect",
-    "DcbAcquireMem", "DcbAtomicGds", "DcbAtomicMem", "DcbClearState", "DcbCondExec",
-    "DcbContextStateOp", "DcbCopyData", "DcbDispatchIndirect", "DcbDmaData", "DcbDrawIndex",
-    "DcbDrawIndexAuto", "DcbDrawIndexIndirect", "DcbDrawIndexIndirectMulti",
-    "DcbDrawIndexMultiInstanced", "DcbDrawIndexOffset", "DcbDrawIndirect", "DcbDrawIndirectMulti",
-    "DcbEventWrite", "DcbGetLodStats", "DcbJump", "DcbMemSemaphore", "DcbPopMarker",
-    "DcbPrimeUtcl2", "DcbPushMarker", "DcbResetQueue", "DcbRewind", "DcbSetBaseIndirectArgs",
-    "DcbSetCfRegisterDirect", "DcbSetCfRegisterRangeDirect", "DcbSetCxRegisterDirect",
-    "DcbSetCxRegistersIndirect", "DcbSetIndexBuffer", "DcbSetIndexCount",
-    "DcbSetIndexIndirectArgs", "DcbSetIndexSize", "DcbSetMarker", "DcbSetNumInstances",
-    "DcbSetPredication", "DcbSetShRegisterDirect", "DcbSetShRegistersIndirect",
-    "DcbSetUcRegisterDirect", "DcbSetUcRegistersIndirect", "DcbSetWorkloadComplete",
-    "DcbSetWorkloadStreamInactive", "DcbSetWorkloadsActive", "DcbStallCommandBufferParser",
-    "DcbWaitRegMem", "DcbWaitUntilSafeForRendering", "DcbWriteData"
+/* Brightness of every second pixel of every second line from 48 on, one byte each. */
+#define PIC_W         1920u
+#define PIC_H         1056u
+#define PIC_Y0        24u
+#define PIC_BYTES     (PIC_W * PIC_H)
+/* It has to fit behind the 2560x1440 motion data and behind the splat buffer of that size. */
+#define GRID_BYTES    (2560u * 1440u * 4u)
+static const uint32_t PIC_OFF[2] = {
+    FG_BUF3_OFF + 2u * FG_HIST_BYTES + GRID_BYTES,
+    FG_BUF3_OFF + FG_SAVED_MOTION_OFF + GRID_BYTES
 };
-#define NAMES_N (sizeof(NAMES) / sizeof(NAMES[0]))
+_Static_assert(2u * FG_HIST_BYTES + GRID_BYTES + PIC_BYTES <= FG_SAVED_MOTION_OFF, "over the saved motion");
+/* FG_BUF_BYTES of the data-only runtime */
+_Static_assert(FG_BUF3_OFF + FG_SAVED_MOTION_OFF + GRID_BYTES + PIC_BYTES <= 0x05000000u, "beyond the buffer");
+_Static_assert(DATA_PROBE_CMD_DW == FG_UI_DW, "one dispatch");
 
 struct file_head {
     char magic[8];
-    uint32_t bytes, fns, pages, calls;      /* calls: ever counted, the ring holds the last ones */
-    uint64_t base;
-    struct fg_rt_ctx ctx;
-    uint32_t td[16];                        /* the game's motion and depth */
-    uint32_t fence[16];
-    struct fg_pace_ctl sched;
-    uint32_t slot_rva[DATA_PROBE_FUNCS];
-    char name[DATA_PROBE_FUNCS][40];
-    uint64_t page[PAGES_MAX];
-};                                          /* then the ring's calls, then the pages */
+    uint32_t w, h, y0;
+    uint32_t buf, flip;         /* must be the same display buffer */
+    uint32_t nop[2];
+    uint32_t from[2];           /* RVA */
+    uint32_t changed;           /* pixels */
+};                              /* then the picture before the UI step, then the one after it */
 
 static struct {
-    int state;              /* 0 = not started, 1 = recording now and then, 2 = over */
+    int state;                  /* 0 = not started, 1 = capturing now and then, 2 = over */
     unsigned long next_ms;
-    unsigned done, tries, n;
-    struct data_fg_slot slot[DATA_PROBE_FUNCS];
-    uint64_t target[DATA_PROBE_FUNCS];
-    char name[DATA_PROBE_FUNCS][40];
+    unsigned done, tries;
+    struct data_fg_slot slot[2];
+    uint64_t fn_nop;
 } P;
 
-static struct file_head g_head;
-static uint16_t g_hash[HASH];
+/* ---- the commands ---- */
 
-/* ---- the stubs ---- */
+static uint32_t *put(uint32_t *p, const uint32_t *dw, uint32_t n) {
+    memcpy(p, dw, n * 4u);
+    return p + n;
+}
+#define PUT(...) do { const uint32_t dw_[] = { __VA_ARGS__ }; p = put(p, dw_, sizeof(dw_) / 4u); } while (0)
+#define LO(va) ((uint32_t)(va))
+#define HI(va) ((uint32_t)((va) >> 32))
 
-/* mov r10d, number; jmp common. Only r10, r11 and the flags change, which every call may
- * change anyway; rax and rcx are put back. */
-void data_probe_make_stubs(uint8_t out[DATA_PROBE_CODE_LEN], uint64_t ctx_buf_va) {
-    static const uint8_t common[] = {
-        0x50,                                           /* push rax */
-        0x51,                                           /* push rcx */
-        0x49, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0,             /* mov r11, &ctx->fg_buf_va */
-        0x4d, 0x8b, 0x1b,                               /* mov r11, [r11] */
-        0x49, 0x81, 0xc3, 0x00, 0x00, 0xe8, 0x04,       /* add r11, RING_OFF */
-        0xb8, 0x01, 0x00, 0x00, 0x00,                   /* mov eax, 1 */
-        0xf0, 0x41, 0x0f, 0xc1, 0x03,                   /* lock xadd [r11], eax */
-        0x25, 0xff, 0x7f, 0x00, 0x00,                   /* and eax, RING_CALLS - 1 */
-        0xc1, 0xe0, 0x05,                               /* shl eax, 5 */
-        0x49, 0x8d, 0x84, 0x03, 0x00, 0x04, 0x00, 0x00, /* lea rax, [r11+rax+RING_FIRST] */
-        0x44, 0x89, 0x10,                               /* mov [rax], r10d */
-        0x64, 0x8b, 0x0c, 0x25, 0, 0, 0, 0,             /* mov ecx, fs:[0] */
-        0x89, 0x48, 0x04,                               /* mov [rax+4], ecx */
-        0x48, 0x89, 0x78, 0x08,                         /* mov [rax+8], rdi */
-        0x48, 0x8b, 0x4c, 0x24, 0x10,                   /* mov rcx, [rsp+16]: the return address */
-        0x48, 0x89, 0x48, 0x10,                         /* mov [rax+16], rcx */
-        0x31, 0xc9,                                     /* xor ecx, ecx */
-        0x48, 0x85, 0xff,                               /* test rdi, rdi */
-        0x74, 0x03,                                     /* je +3 */
-        0x48, 0x8b, 0x0f,                               /* mov rcx, [rdi]: where it writes next */
-        0x48, 0x89, 0x48, 0x18,                         /* mov [rax+24], rcx */
-        0x4f, 0x8b, 0x5c, 0xd3, 0x40,                   /* mov r11, [r11+r10*8+RING_TARGETS] */
-        0x59, 0x58,                                     /* pop rcx; pop rax */
-        0x41, 0xff, 0xe3                                /* jmp r11 */
+/* The same packets, with the same flags, as GTA uses before it reads something it has drawn. */
+void data_probe_commands(uint32_t cmd[DATA_PROBE_CMD_DW], uint64_t shader, uint64_t desc,
+                         uint64_t ready, uint64_t done, uint32_t n) {
+    uint32_t *p = cmd;
+    PUT(0xc0004600u, 0x0000002eu);                              /* flush the colour metadata */
+    PUT(0xc0064900u, 0x0000052du, 0x20010000u, LO(ready), HI(ready), n, 0u, 0u); /* and the colours */
+    PUT(0xc0053c00u, 0x00000013u, LO(ready), HI(ready), n, 0xffffffffu, 0x19u);  /* wait for that */
+    /* what the host has written, then the shader's caches */
+    PUT(0xc0065800u, 0u, 1u, 0u, LO(desc >> 8), HI(desc >> 8), 0x19u, 0x000253a0u);
+    PUT(0xc0065800u, 0x80000000u, 0u, 0u, 0u, 0u, 0x19u, 0x000203a0u);
+    /* everything GTA itself sets again for each of its dispatches */
+    PUT(0xc0027600u, 0x240u, LO(desc), HI(desc));               /* USER_DATA_0/1 */
+    PUT(0xc0027600u, 0x20cu, LO(shader >> 8), HI(shader >> 8)); /* PGM_LO/HI */
+    PUT(0xc0027600u, 0x212u, 0x402c0042u, 0x00000984u);         /* RSRC1/2: 12 VGPRs, x and y */
+    PUT(0xc0017600u, 0x228u, 0u);                               /* RSRC3 */
+    PUT(0xc0037600u, 0x207u, 8u, 8u, 1u);                       /* NUM_THREAD */
+    PUT(0xc0031500u, PIC_W / 32u, PIC_H / 8u, 1u, 0x41u);       /* DISPATCH_DIRECT, wave64 */
+    PUT(0xc0064900u, 0x0630e528u, 0x20010000u, LO(done), HI(done), n, 0u, 0u); /* to memory */
+    while (p < cmd + DATA_PROBE_CMD_DW)
+        *p++ = 0x80000000u;
+}
+
+/* As fill_swap_tsharp() in fg_runtime.c, for 3840x2160. */
+static void picture_desc(uint32_t d[10], uint64_t pic, int sdr, uint64_t dst) {
+    const uint32_t desc[10] = {
+        LO(pic >> 8), (sdr ? 0xc3800000u : 0xc3200000u) | HI(pic >> 8), (3839u >> 2) | (2159u << 14),
+        0x91b00facu, 0u, 0x00700000u, 0u, 0u, LO(dst), HI(dst)
     };
-    uint32_t i;
-    _Static_assert(sizeof(common) <= DATA_PROBE_COMMON, "common part");
-    memset(out, 0xcc, DATA_PROBE_CODE_LEN);
-    memcpy(out, common, sizeof(common));
-    memcpy(out + 4, &ctx_buf_va, 8u);
-    for (i = 0; i < DATA_PROBE_FUNCS; i++) {
-        uint32_t at = DATA_PROBE_COMMON + i * DATA_PROBE_STUB_LEN;
-        int32_t rel = -(int32_t)(at + 11u);
-        memcpy(out + at, "\x41\xba", 2u);
-        memcpy(out + at + 2u, &i, 4u);
-        out[at + 6u] = 0xe9;
-        memcpy(out + at + 7u, &rel, 4u);
-    }
+    memcpy(d, desc, sizeof(desc));
 }
 
-/* ---- small helpers ---- */
+/* ---- one capture ---- */
 
-static uint64_t now_us(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000000ull + (uint64_t)t.tv_nsec / 1000ull;
-}
-
-static int plausible(uint64_t va) { return va >> 20 && !(va >> 47); }
-
-static int read_state(const struct data_probe_target *t, uint64_t buf) {
-    return !proc_read(t->pid, t->ctx, (uint8_t *)&g_head.ctx, sizeof(g_head.ctx)) &&
-           !proc_read(t->pid, buf + FG_SCRATCH_OFF + FG_VEL_TD_OFF, (uint8_t *)g_head.td,
-                      sizeof(g_head.td) + sizeof(g_head.fence) + sizeof(g_head.sched));
-}
-_Static_assert(offsetof(struct file_head, fence) - offsetof(struct file_head, td) == FG_FENCE_OFF - FG_VEL_TD_OFF &&
-               offsetof(struct file_head, sched) - offsetof(struct file_head, td) == FG_SCHED_OFF - FG_VEL_TD_OFF,
-               "read_state() reads them in one go");
-
-/* ---- which functions the game calls ---- */
-
-static void add_function(const struct data_probe_target *t, uint64_t now, const char *name) {
-    uint64_t at = data_fg_import_slot(t->base, now);
-    if (!now || !at || P.n == DATA_PROBE_FUNCS)
-        return;
-    P.slot[P.n] = (struct data_fg_slot){ at, now, t->stubs + DATA_PROBE_COMMON + P.n * DATA_PROBE_STUB_LEN };
-    P.target[P.n] = now;
-    snprintf(P.name[P.n], sizeof(P.name[0]), "%s", name);
-    P.n++;
-}
-
-static int find_functions(const struct data_probe_target *t) {
+static int swap(const struct data_probe_target *t, int in) {
+    struct data_fg_slot h[2];
     unsigned i;
-    char full[64];
-    if (!data_fg_read_imports(t->pid, t->base))
-        return 0;
-    /* These two hold the runtime's own hooks: 0 is the submit, 1 the SetFlip. */
-    add_function(t, t->submit, "SubmitDcb");
-    add_function(t, t->set_flip, "DcbSetFlip");
-    if (P.n != 2u)
-        return 0;
-    for (i = 0; i < NAMES_N; i++) {
-        snprintf(full, sizeof(full), "sceAgc%s", NAMES[i]);
-        add_function(t, proc_sym(t->pid, "libSceAgc", full), NAMES[i]);
-    }
-    logmsg("INFO", "fg_probe: GTA imports %u of %u command functions", P.n - 2u, (unsigned)NAMES_N);
+    for (i = 0; i < 2u; i++)
+        h[i] = in ? P.slot[i] : (struct data_fg_slot){ P.slot[i].slot, P.slot[i].to, P.slot[i].from };
+    return data_fg_swap_imports(t->pid, h, 2u);
+}
+
+static int put32(const struct data_probe_target *t, uint64_t va, uint32_t v) {
+    return !proc_write(t->pid, va, (const uint8_t *)&v, 4u);
+}
+
+static int read_picture(const struct data_probe_target *t, uint64_t va, uint8_t *out) {
+    uint32_t k;
+    for (k = 0; k < PIC_BYTES; k += CHUNK)
+        if (proc_read(t->pid, va + k, out + k, PIC_BYTES - k < CHUNK ? PIC_BYTES - k : CHUNK))
+            return 0;
     return 1;
 }
 
-static int swap(const struct data_probe_target *t, int in) {
-    struct data_fg_slot h[DATA_PROBE_FUNCS];
-    unsigned i;
-    for (i = 0; i < P.n; i++)
-        h[i] = in ? P.slot[i] : (struct data_fg_slot){ P.slot[i].slot, P.slot[i].to, P.slot[i].from };
-    return data_fg_swap_imports(t->pid, h, P.n);
-}
-
-/* ---- one recording ---- */
-
-/* Stops the game between the start of the generator's passes and the release of the next frame:
- * the last submitted commands are complete then and stay. 1 = stopped there. */
-static int stop_in_passes(const struct data_probe_target *t, uint64_t buf) {
-    uint64_t until = now_us() + 200000u;
-    uint32_t seq;
-    if (!read_state(t, buf))
-        return 0;
-    for (seq = g_head.ctx.pending_seq; g_head.ctx.pending_seq == seq;)
-        if (now_us() > until || !read_state(t, buf))
-            return 0;
-    seq = g_head.ctx.pending_seq;
-    if (proc_pause(t->pid, 1))
-        return 0;
-    if (read_state(t, buf) && g_head.ctx.pending_seq == seq && g_head.sched.held_tail != g_head.sched.held_head &&
-        g_head.sched.fg_done_head == g_head.sched.held_head)
-        return 1;
-    proc_pause(t->pid, 0);
-    return 0;
-}
-
-/* Reads the page of va once. The commands are written through the same mapping, plain memory. */
-static void add_page(const struct data_probe_target *t, uint64_t va, uint8_t *pages) {
-    uint32_t h, n = g_head.pages;
-    va &= ~(uint64_t)(CHUNK - 1u);
-    if (!plausible(va) || n == PAGES_MAX)
-        return;
-    for (h = (uint32_t)(va >> 14) % HASH; g_hash[h]; h = (h + 1u) % HASH)
-        if (g_head.page[g_hash[h] - 1u] == va)
-            return;
-    if (!proc_is_rw_va(t->pid, va, CHUNK) || proc_read(t->pid, va, pages + (size_t)n * CHUNK, CHUNK))
-        return;
-    g_head.page[n] = va;
-    g_hash[h] = (uint16_t)(n + 1u);
-    g_head.pages = n + 1u;
-}
-
-/* Buffers that a saved page calls or goes on in: INDIRECT_BUFFER packets. */
-static void add_called(const struct data_probe_target *t, uint32_t page, uint8_t *pages) {
-    const uint32_t *d = (const uint32_t *)(const void *)(pages + (size_t)page * CHUNK);
-    uint32_t i, k;
-    for (i = 0; i + 4u <= CHUNK / 4u; i++) {
-        uint32_t bytes = (d[i + 3u] & 0xfffffu) * 4u;
-        uint64_t va = (((uint64_t)(d[i + 2u] & 0xffffu) << 32) | d[i + 1u]) & ~3ull;
-        if (d[i] != 0xc0023f00u || !bytes)
-            continue;
-        for (k = 0; k < bytes + CHUNK; k += CHUNK)
-            add_page(t, va + (k < bytes ? k : bytes - 4u), pages);
-    }
-}
-
-static void count_calls(const struct call *c, uint32_t n) {
-    uint32_t i, per[DATA_PROBE_FUNCS] = { 0u }, frames;
-    char line[200] = "";
-    size_t len = 0;
-    for (i = 0; i < n; i++)
-        if (c[i].fn < P.n)
-            per[c[i].fn]++;
-    frames = per[1] ? per[1] : 1u;
-    for (i = 0; i < P.n; i++) {
-        char one[64];
-        snprintf(one, sizeof(one), "%s%s %.1f", len ? ", " : "", P.name[i], (double)per[i] / frames);
-        if (len + strlen(one) >= sizeof(line)) {
-            logmsg("INFO", "fg_probe: %s", line);
-            len = 0;
-            memmove(one, one + 2, strlen(one) - 1u);
+/* Everything the runtime and the shader need. Written while the hooks are not in. */
+static int prepare(const struct data_probe_target *t, const struct fg_rt_ctx *c, uint32_t n) {
+    const uint64_t scratch = c->fg_buf_va + FG_SCRATCH_OFF;
+    static struct fg_ui ui, back;
+    uint32_t d[10], dback[10], s, b;
+    memset(&ui, 0, sizeof(ui));
+    ui.fn_wait = P.slot[0].from;
+    ui.fn_release = P.slot[1].from;
+    ui.fn_nop = P.fn_nop;
+    ui.flip = ~0u;
+    for (s = 0; s < 2u; s++)
+        for (b = 0; b < 2u; b++) {
+            const uint64_t desc = scratch + FG_UI_DESC_OFF + (s * 2u + b) * 0x100u;
+            picture_desc(d, c->swap_bufs[b], (c->reg_state & FG_BUFFER_SDR) != 0u, c->fg_buf_va + PIC_OFF[s]);
+            if (proc_write(t->pid, desc, (const uint8_t *)d, sizeof(d)) ||
+                proc_read(t->pid, desc, (uint8_t *)dback, sizeof(dback)) || memcmp(d, dback, sizeof(d)))
+                return 0;
+            data_probe_commands(ui.cmd[s][b], scratch + FG_SHADER_OFF + FG_UI_PGM, desc,
+                                scratch + FG_UI_LABEL_OFF + s * 0x40u,
+                                scratch + FG_UI_LABEL_OFF + 0x80u + s * 0x40u, n);
         }
-        snprintf(line + len, sizeof(line) - len, "%s", one);
-        len = strlen(line);
-    }
-    logmsg("INFO", "fg_probe: %s (calls per SetFlip)", line);
+    for (s = 0; s < 4u; s++)
+        if (!put32(t, scratch + FG_UI_LABEL_OFF + s * 0x40u, 0u))
+            return 0;
+    return !proc_write(t->pid, scratch + FG_UI_OFF, (const uint8_t *)&ui, sizeof(ui)) &&
+           !proc_read(t->pid, scratch + FG_UI_OFF, (uint8_t *)&back, sizeof(back)) && !memcmp(&ui, &back, sizeof(ui));
 }
 
-static int save(const uint8_t *calls, const uint8_t *pages) {
+/* What changed between the two, for the log: how much, and in which part of the screen. */
+static uint32_t compare(const uint8_t *a, const uint8_t *b) {
+    uint32_t x, y, all = 0u, map = 0u, x0 = PIC_W, x1 = 0u, y0 = PIC_H, y1 = 0u;
+    for (y = 0; y < PIC_H; y++)
+        for (x = 0; x < PIC_W; x++) {
+            int d = (int)a[y * PIC_W + x] - (int)b[y * PIC_W + x];
+            if (d >= -3 && d <= 3)
+                continue;
+            all++;
+            map += x < PIC_W / 4u && y > PIC_H * 2u / 3u;
+            x0 = x < x0 ? x : x0;
+            x1 = x > x1 ? x : x1;
+            y0 = y < y0 ? y : y0;
+            y1 = y;
+        }
+    if (all)
+        logmsg("INFO", "fg_ui: the UI step changed %.2f%% of the picture, x %u..%u, y %u..%u; %.2f%% of the corner with the minimap",
+               100.0 * all / PIC_BYTES, x0 * 2u, x1 * 2u, (y0 + PIC_Y0) * 2u, (y1 + PIC_Y0) * 2u,
+               100.0 * map / (PIC_W / 4u * (PIC_H - PIC_H * 2u / 3u - 1u)));
+    else
+        logmsg("INFO", "fg_ui: the UI step changed nothing");
+    return all;
+}
+
+static int save(const struct file_head *h, const uint8_t *pics) {
     char name[64];
     FILE *f;
     int ok;
-    memcpy(g_head.magic, "FGCMDS1", 8u);
-    g_head.bytes = (uint32_t)sizeof(g_head);
-    g_head.fns = P.n;
     snprintf(name, sizeof(name), DATA_PROBE_FILE, P.done + 1u);
     f = fopen(name, "wb");
-    ok = f && fwrite(&g_head, sizeof(g_head), 1u, f) == 1u &&
-         fwrite(calls, sizeof(struct call), RING_CALLS, f) == RING_CALLS &&
-         fwrite(pages, CHUNK, g_head.pages, f) == g_head.pages;
+    ok = f && fwrite(h, sizeof(*h), 1u, f) == 1u && fwrite(pics, PIC_BYTES, 2u, f) == 2u;
     if (f && fclose(f))
         ok = 0;
     return ok;
 }
 
 /* Returns 0 when nothing more should be tried. */
-static int record(const struct data_probe_target *t, uint64_t buf) {
-    uint8_t head[RING_FIRST], back[RING_FIRST];
-    uint8_t *calls = malloc(RING_CALLS * sizeof(struct call)), *pages = malloc((size_t)PAGES_MAX * CHUNK);
-    const struct call *c = (const struct call *)(const void *)calls;
-    uint64_t t0;
-    uint32_t i, k, n = 0, ms = 0;
-    int stopped = 0, ok = 0, out;
+static int capture(const struct data_probe_target *t, const struct fg_rt_ctx *c) {
+    const uint64_t ui_va = c->fg_buf_va + FG_SCRATCH_OFF + FG_UI_OFF;
+    const uint64_t done_va = c->fg_buf_va + FG_SCRATCH_OFF + FG_UI_LABEL_OFF + 0x80u;
+    const uint32_t n = P.tries + 1u;
+    struct fg_ui ui;
+    struct file_head h;
+    uint32_t i, done[2] = { 0u, 0u };
+    uint8_t *pics;
+    int in, out, finished, ok = 0;
 
-    memset(head, 0, sizeof(head));
-    memcpy(head + RING_TARGETS, P.target, sizeof(P.target));
-    memset(back, 0xa5, sizeof(back));
-    if (!calls || !pages || proc_write(t->pid, buf + RING_OFF, head, sizeof(head)) ||
-        proc_read(t->pid, buf + RING_OFF, back, sizeof(back)) || memcmp(head, back, sizeof(head))) {
-        logmsg("WARN", "fg_probe: no room to record");
-        free(calls);
-        free(pages);
+    if (!prepare(t, c, n)) {
+        logmsg("WARN", "fg_ui: the commands could not be written");
         return 0;
     }
-    /* Real memory now, not while the game stands still. */
-    memset(calls, 0xff, RING_CALLS * sizeof(struct call));
-    memset(pages, 0, (size_t)PAGES_MAX * CHUNK);
-    memset(&g_head, 0, sizeof(g_head));
-    memset(g_hash, 0, sizeof(g_hash));
-    g_head.base = t->base;
-    memcpy(g_head.name, P.name, sizeof(g_head.name));
-    for (i = 0; i < P.n; i++)
-        g_head.slot_rva[i] = (uint32_t)(P.slot[i].slot - t->base);
-
+    memset(&ui, 0, sizeof(ui));
     if (!swap(t, 1)) {
-        logmsg("WARN", "fg_probe: the stubs could not be set");
-        free(calls);
-        free(pages);
+        logmsg("WARN", "fg_ui: the hooks could not be set");
         return 0;
     }
-    usleep(RECORD_US);
-    for (i = 0; i < STOP_TRIES && !stopped; i++)
-        stopped = stop_in_passes(t, buf);
-    if (stopped) {
-        t0 = now_us();
-        ok = !proc_read(t->pid, buf + RING_OFF, (uint8_t *)&g_head.calls, 4u);
-        for (k = 0; k < RING_CALLS * sizeof(struct call); k += CHUNK)
-            ok &= !proc_read(t->pid, buf + RING_OFF + RING_FIRST + k, calls + k, CHUNK);
-        n = g_head.calls < RING_CALLS ? g_head.calls : RING_CALLS;
-        /* The newest first, in case there are too many. */
-        for (i = 0; ok && i < n; i++) {
-            uint64_t at = c[(g_head.calls - 1u - i) & (RING_CALLS - 1u)].cursor;
-            add_page(t, at, pages);
-            add_page(t, at + 0x1000u, pages);
-        }
-        for (i = 0; ok && i < g_head.pages; i++)
-            add_called(t, i, pages);
-        proc_pause(t->pid, 0);
-        ms = (uint32_t)(now_us() - t0) / 1000u;
+    in = put32(t, ui_va + offsetof(struct fg_ui, arm), 1u);
+    for (i = 0; in && i < POLLS && !(done[0] == n && done[1] == n && ui.flip != ~0u); i++) {
+        usleep(2000);
+        if (proc_read(t->pid, ui_va, (uint8_t *)&ui, offsetof(struct fg_ui, cmd)) ||
+            proc_read(t->pid, done_va, (uint8_t *)&done[0], 4u) ||
+            proc_read(t->pid, done_va + 0x40u, (uint8_t *)&done[1], 4u))
+            break;
     }
     out = swap(t, 0) || swap(t, 0);
     if (!out)
-        logmsg("WARN", "fg_probe: the stubs could not be taken out; they stay until the game restarts");
-    if (!stopped) {
-        logmsg("INFO", "fg_probe: could not stop the game at the right moment");
-    } else {
-        ok = ok && n && save(calls, pages);
-        count_calls(c, n);
-        logmsg(ok ? "OK" : "WARN", "fg_probe: recording %u %s: %u calls, %u pages, game stopped for %u ms",
-               P.done + 1u, ok ? "saved" : "NOT saved", g_head.calls, g_head.pages, ms);
-        P.done += ok != 0;
+        logmsg("WARN", "fg_ui: the hooks could not be taken out; they stay until the game restarts");
+
+    memset(&h, 0, sizeof(h));
+    memcpy(h.magic, "FGUI1", 6u);
+    h.w = PIC_W;
+    h.h = PIC_H;
+    h.y0 = PIC_Y0;
+    h.buf = ui.buf;
+    h.flip = ui.flip;
+    for (i = 0; i < 2u; i++) {
+        h.nop[i] = ui.nop[i];
+        h.from[i] = ui.from[i] ? (uint32_t)(ui.from[i] - t->base) : 0u;
     }
-    free(calls);
-    free(pages);
+    logmsg("INFO", "fg_ui: arm %u, step %u, buffer %u, shown %d, room 0x%x 0x%x, called from 0x%x 0x%x, done %u %u of %u",
+           ui.arm, ui.step, ui.buf, (int)ui.flip, h.nop[0], h.nop[1], h.from[0], h.from[1], done[0], done[1], n);
+    finished = done[0] == n && done[1] == n;
+    if (finished && (pics = malloc(2u * PIC_BYTES)) != NULL) {
+        ok = read_picture(t, c->fg_buf_va + PIC_OFF[0], pics) &&
+             read_picture(t, c->fg_buf_va + PIC_OFF[1], pics + PIC_BYTES);
+        if (ok) {
+            h.changed = compare(pics, pics + PIC_BYTES);
+            ok = save(&h, pics);
+        }
+        free(pics);
+    }
+    logmsg(ok ? "OK" : "WARN", "fg_ui: picture %u %s", P.done + 1u, ok ? "saved" : "NOT saved");
+    P.done += ok != 0;
+    if ((ui.nop[0] | ui.nop[1]) != 0u || !ui.step)
+        /* Commands may have gone in without ever finishing: whatever that was, not again. */
+        return out && (finished || !ui.step);
+    P.tries = TRIES; /* no room in the command buffer, so nothing was put there; no use trying more */
     return out;
 }
 
@@ -365,6 +256,32 @@ static int guard_on(void) {
     fsync(fileno(f));
     fclose(f);
     return 1;
+}
+
+static int find_functions(const struct data_probe_target *t) {
+    static const char *const names[2] = { "sceAgcDcbWaitUntilSafeForRendering", "sceAgcCbReleaseMem" };
+    static const uint32_t entry[2] = { FG_ENTRY_UI_WAIT, FG_ENTRY_UI_RELEASE };
+    unsigned i;
+    if (!data_fg_read_imports(t->pid, t->base))
+        return 0;
+    for (i = 0; i < 2u; i++) {
+        uint64_t fn = proc_sym(t->pid, "libSceAgc", names[i]);
+        uint64_t at = fn ? data_fg_import_slot(t->base, fn) : 0u;
+        if (!at)
+            return 0;
+        P.slot[i] = (struct data_fg_slot){ at, fn, t->code + entry[i] };
+    }
+    P.fn_nop = proc_sym(t->pid, "libSceAgc", "sceAgcCbNop");
+    return P.fn_nop != 0u;
+}
+
+/* The two free places are only free with this picture and motion size. */
+static int sizes_fit(const struct data_probe_target *t, const struct fg_rt_ctx *c) {
+    uint32_t td[4] = { 0u };
+    if (c->swap_w != 3840u || c->swap_h != 2160u || !c->swap_bufs[0] || !c->swap_bufs[1] ||
+        proc_read(t->pid, c->fg_buf_va + FG_SCRATCH_OFF + FG_VEL_TD_OFF, (uint8_t *)td, sizeof(td)))
+        return 0;
+    return ((((td[2] & 0xfffu) << 2) | (td[1] >> 30)) + 1u) == 2560u && ((td[2] >> 14) & 0x3fffu) + 1u == 1440u;
 }
 
 void data_probe_begin(void) { memset(&P, 0, sizeof(P)); }
@@ -381,32 +298,40 @@ void data_probe_tick(const struct data_probe_target *t, unsigned long now) {
         return;
     P.next_ms = now + EVERY_MS;
     memset(&c, 0, sizeof(c));
-    if (proc_read(t->pid, t->ctx, (uint8_t *)&c, sizeof(c)) || !c.fg_buf_va)
+    if (proc_read(t->pid, t->ctx, (uint8_t *)&c, sizeof(c)) || !c.fg_buf_va || !(c.reg_state & FG_BUFFER_REGISTERED))
         return;
     if (!P.state) {
         P.state = 2;
         if (access(DATA_PROBE_GUARD, F_OK) == 0) {
-            logmsg("WARN", "fg_probe: the last recording did not end well; off. To try again, delete %s", DATA_PROBE_GUARD);
+            logmsg("WARN", "fg_ui: the last capture did not end well; off. To try again, delete %s", DATA_PROBE_GUARD);
             return;
         }
         if (!find_functions(t)) {
-            logmsg("WARN", "fg_probe: the import slots were not found; nothing is recorded");
+            logmsg("WARN", "fg_ui: the import slots were not found; nothing is captured");
             return;
         }
         P.state = 1;
+    }
+    if (!sizes_fit(t, &c)) {
+        logmsg("INFO", "fg_ui: needs a 3840x2160 picture with 2560x1440 motion");
+        P.state = 2;
+        return;
     }
     if (!guard_on()) {
         P.state = 2;
         return;
     }
-    logmsg("INFO", "fg_probe: recording ...");
     ps5_log_flush(); /* if the game or console dies now, the log says where */
-    go_on = record(t, c.fg_buf_va);
+    go_on = capture(t, &c);
     if (go_on)
         remove(DATA_PROBE_GUARD);
-    if (!go_on || P.done == RECORDINGS || ++P.tries == RECORDINGS * 3u) {
+    P.tries++;
+    if (!go_on || P.done == CAPTURES || P.tries >= TRIES) {
         P.state = 2;
-        logmsg("OK", "fg_probe: RECORDING IS DONE (%u files)", P.done);
+        logmsg("OK", "fg_ui: THE UI TEST IS DONE (%u pictures)", P.done);
+        notify("UI test done: %u of %u pictures saved", P.done, CAPTURES);
+    } else if (P.done) {
+        notify("UI test: picture %u of %u saved, next one in 15 s", P.done, CAPTURES);
     }
     ps5_log_flush();
 }

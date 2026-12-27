@@ -22,8 +22,7 @@
 #define STUB_LEN      64u
 #define STUBS_MAX     6u
 #define SYMS_OFF      0x100u
-#define PROBE_OFF     0x3200u   /* data_probe.c's stubs, behind them */
-#define MEASURE       1         /* data_probe.c records how GTA builds its frames */
+#define MEASURE       1         /* data_probe.c tests how much of the UI can be told apart */
 #define SLOTS         DATA_FG_IMPORTS
 #define INSTALL_MS    15000u
 #define SYMS_TRIES    20u
@@ -43,14 +42,13 @@ _Static_assert(FG_ENTRY_TAA2U_EXEC == DATA_FG_EXEC_OFF, "data_fg_exec_va() retur
 /* The runtime looks this far in front of its table for the 120 Hz symbols: must be zero there. */
 _Static_assert(SYMS_OFF >= FG_RT_SYMS_RVA - FORCE120_SYM_RVA, "120 Hz table");
 _Static_assert(SYMS_OFF + sizeof(struct fg_rt_syms) <= PAGE, "table page");
-_Static_assert(STUBS_OFF + STUBS_MAX * STUB_LEN <= PROBE_OFF, "stubs overlap");
-_Static_assert(PROBE_OFF + DATA_PROBE_CODE_LEN <= PAGE, "code page");
+_Static_assert(STUBS_OFF + STUBS_MAX * STUB_LEN <= PAGE, "code page");
 
 static struct {
     enum data_fg_state st;
     int in_game;            /* the hooks are set */
     int adopt;              /* look for a runtime an earlier payload left in the game */
-    int installed;          /* this payload put the runtime in, so the stubs of data_probe.c too */
+    int installed;          /* this payload put the runtime in, so with what data_probe.c needs */
     unsigned long until, next_ms, last_ms, summary_ms;
     unsigned syms_tries, late_tries;
     int setflip_ok, reg_seen;
@@ -312,9 +310,6 @@ static int make_code(uint64_t base, struct data_fg_slot hot[STUBS_MAX], unsigned
             continue;
         hot[(*hot_n)++] = h;
     }
-    if (MEASURE)
-        data_probe_make_stubs(g_code + PROBE_OFF, base + vt_profile_get()->fg_rt_ctx_rva +
-                              offsetof(struct fg_rt_ctx, fg_buf_va));
     return *hot_n != 0;
 }
 
@@ -717,9 +712,7 @@ static void watch(uint32_t pid, uint64_t base, unsigned long now) {
         summary(pid, &c);
     }
     if (MEASURE && g.st == DATA_FG_ACTIVE && g.installed && g.setflip_ok) {
-        const uint64_t code = code_page(base);
-        const struct data_probe_target t = { pid, base, base + vt_profile_get()->fg_rt_ctx_rva, code + PROBE_OFF,
-                                             code + FG_ENTRY_SUBMIT_DCB, code + FG_ENTRY_DCB_SET_FLIP };
+        const struct data_probe_target t = { pid, base, base + vt_profile_get()->fg_rt_ctx_rva, code_page(base) };
         data_probe_tick(&t, now);
     }
 }

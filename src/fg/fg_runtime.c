@@ -78,6 +78,12 @@ __asm__(
     "  .p2align 3\n"
     "  jmp fg_hook_dcb_set_flip\n"
     "  .p2align 3\n"
+#ifdef FG_DATA_ONLY
+    "  jmp fg_hook_ui_wait\n"
+    "  .p2align 3\n"
+    "  jmp fg_hook_ui_release\n"
+    "  .p2align 3\n"
+#endif
     ".previous\n"
 );
 
@@ -1115,6 +1121,72 @@ int64_t fg_hook_submit_dcb(uint64_t a0, uint64_t a1, uint64_t a2,
     }
     return rc;
 }
+#ifdef FG_DATA_ONLY
+/* data_probe.c hooks these two for a moment only, and not before the buffer exists. */
+static inline struct fg_ui *fg_ui(const struct fg_rt_ctx *c) {
+    return (struct fg_ui *)(uintptr_t)(c->fg_buf_va + FG_SCRATCH_OFF + FG_UI_OFF);
+}
+__attribute__((used, visibility("hidden")))
+uint64_t fg_hook_ui_wait(uint64_t dcb, uint64_t vo_handle, uint64_t buf_idx) {
+    struct fg_ui *ui = fg_ui(fg_ctx(fg_syms()));
+    if (__atomic_load_n(&ui->arm, __ATOMIC_ACQUIRE) == 1u && (uint32_t)buf_idx <= 1u) {
+        ui->buf = (uint32_t)buf_idx;
+        ui->dcb = dcb;
+        ui->step = 0u;
+        __atomic_store_n(&ui->arm, 2u, __ATOMIC_RELEASE);
+    }
+    return ((uint64_t (*)(uint64_t, uint64_t, uint64_t))(uintptr_t)ui->fn_wait)(dcb, vo_handle, buf_idx);
+}
+/* Many threads come through here at once, but only the one that builds the main command buffer
+ * has that dcb. The room comes from GTA's own library as a NOP packet: if it is not exactly
+ * that, it stays a NOP. Returns the real CbReleaseMem. */
+__attribute__((used, visibility("hidden")))
+uint64_t fg_ui_release(uint64_t dcb, uint64_t from) {
+    struct fg_ui *ui = fg_ui(fg_ctx(fg_syms()));
+    if (__atomic_load_n(&ui->arm, __ATOMIC_ACQUIRE) == 2u && ui->dcb == dcb) {
+        uint32_t step = ui->step & 1u;
+        uint32_t *p = ((uint32_t *(*)(uint64_t, uint32_t))(uintptr_t)ui->fn_nop)(dcb, FG_UI_DW);
+        uint32_t head = valid_va((uint64_t)(uintptr_t)p) ? p[0] : 0u;
+        uint32_t n = ((head >> 16) & 0x3fffu) + 2u;
+        ui->from[step] = from;
+        ui->nop[step] = head;
+        if ((head & 0xc000ff00u) == 0xc0001000u && n - FG_UI_DW <= 2u) {
+            const uint32_t *cmd = ui->cmd[step][ui->buf & 1u];
+            while (n > FG_UI_DW)
+                p[--n] = 0x80000000u;
+            copydw(p + 1, cmd + 1, FG_UI_DW - 1u);
+            p[0] = cmd[0];
+        }
+        ui->step = step + 1u;
+        if (step)
+            __atomic_store_n(&ui->arm, 3u, __ATOMIC_RELEASE);
+    }
+    return ui->fn_release;
+}
+/* CbReleaseMem has arguments on the stack, so it is entered with everything as it was. */
+__asm__(
+    ".text\n"
+    "fg_hook_ui_release:\n"
+    "  push %rdi\n"
+    "  push %rsi\n"
+    "  push %rdx\n"
+    "  push %rcx\n"
+    "  push %r8\n"
+    "  push %r9\n"
+    "  push %rax\n"
+    "  mov 56(%rsp), %rsi\n"
+    "  call fg_ui_release\n"
+    "  mov %rax, %r11\n"
+    "  pop %rax\n"
+    "  pop %r9\n"
+    "  pop %r8\n"
+    "  pop %rcx\n"
+    "  pop %rdx\n"
+    "  pop %rsi\n"
+    "  pop %rdi\n"
+    "  jmp *%r11\n"
+);
+#endif
 __attribute__((used, visibility("hidden")))
 uint32_t *fg_hook_dcb_set_flip(void *dcb, uint32_t vo_handle, int32_t buf_idx,
                                uint32_t flip_mode, int64_t flip_arg) {
@@ -1128,6 +1200,13 @@ uint32_t *fg_hook_dcb_set_flip(void *dcb, uint32_t vo_handle, int32_t buf_idx,
         return (uint32_t *)0;
     if (sched)
         __atomic_fetch_add(&sched->sf_calls, 1u, __ATOMIC_RELAXED);
+#ifdef FG_DATA_ONLY
+    if (sched) {
+        struct fg_ui *ui = fg_ui(c);
+        if (ui->arm == 3u && ui->flip == ~0u)
+            ui->flip = (uint32_t)buf_idx;
+    }
+#endif
     if (sched && (uint32_t)buf_idx <= 1u && pace_active(s, c)) {
         uint32_t ec = __atomic_load_n(&c->exec_count, __ATOMIC_RELAXED);
         uint32_t prev_ec = sched->last_sf_exec;

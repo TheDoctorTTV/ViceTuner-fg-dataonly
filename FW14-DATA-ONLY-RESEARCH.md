@@ -629,18 +629,39 @@ The other tool is comparing frames of a 60 FPS recording: every second one is ge
   swapping data pointers. It draws its menu through GTA's own UI (Scaleform) and swaps the vtable
   slot `0xa226ec0` (01.003.001), called for the HUD movie. That one looks like the movie's
   update, not its drawing.
-  **`2.4.4-fg14` records what is needed to find the place (not run yet).** The picture is that of
-  fg13. `data_probe.c` was rewritten for it; what it did in fg10 is in the git history. Three
-  times, 20, 50 and 80 seconds after the first generated frame, it points GTA's import slots for
-  up to 62 command functions of `libSceAgc` at stubs for a third of a second. They note function,
-  thread, return address and position in the command buffer (32768 calls, in the free room behind
-  the saved motion). Then it stops the game during our passes and saves those calls and the
-  command memory they went to: `/data/vicetuner/fg_cmds_1.bin` to `_3.bin`, up to 23 MB each. The
-  import slots are put back after every recording. The log lines start with `fg_probe:`.
-  What to look for on the PC: the last writes to the display buffer (its address is in the file),
-  the first UI draws behind them, and a recorded call in between that comes once per frame from
-  the same return address. If the game does not call the library there, the commands would have to
-  be changed in `fg_hook_submit_dcb` instead.
+  **What `2.4.4-fg14` recorded.** Three times it pointed GTA's import slots for 36 command
+  functions of `libSceAgc` at small stubs and saved the calls and the command memory behind them.
+  The end of every frame in GTA's main command buffer looks like this (01.003.001):
+
+  ```
+  DcbWaitUntilSafeForRendering          once per frame, caller 0x21e74
+  DcbAcquireMem, DcbJump -> list A      one full-screen draw: the finished scene goes into the
+                                        display buffer
+  CbReleaseMem, WaitRegMem, AcquireMem  a barrier, caller 0x22224      <- step 1
+  DcbJump -> list B                     clears a 4K layer with alpha, draws UI into it, then one
+                                        full-screen draw puts the layer on the display buffer
+  CbReleaseMem, WaitRegMem, AcquireMem  a barrier, caller 0x22224      <- step 2
+  ... DcbSetFlip
+  ```
+
+  With the mod menu open, list B held 8 draws with 17874 indices (`DcbDrawIndex`, caller
+  0x98034), so the menu is in that layer. With only the minimap on screen, as far as known, the
+  layer got no draws at all, and nothing else that looks like the minimap turned up either. The
+  tables that name textures and targets were not saved, so those files cannot settle it.
+  **`2.4.4-fg15` tests it with pictures (not run yet).** The picture is that of fg13. For a moment
+  GTA's import slots for `DcbWaitUntilSafeForRendering` and `CbReleaseMem` go through the runtime
+  (`fg_hook_ui_wait`, `fg_hook_ui_release`). The first one notes GTA's command buffer. At the
+  next two barriers in that buffer the runtime asks `sceAgcCbNop` for room and puts its own
+  commands there: flush what was drawn, wait, one dispatch of `fg_ui_main`, which keeps the
+  brightness of every second pixel of every second line. If what comes back is not exactly a NOP
+  packet, nothing is put there. The game is not stopped. 20 seconds after the first generated
+  frame and then every 15 seconds, eight times, `data_probe.c` saves the pictures from before and
+  after the UI step to `/data/vicetuner/fg_ui_1.bin` to `_8.bin` (48 bytes, then twice 1920x1056
+  bytes, from line 48 of the picture on, 4 MB each) and shows a notification. The log lines start
+  with `fg_ui:` and already say how much the UI step changed, and where. Needs 3840x2160 with
+  2560x1440 motion, because the two pictures sit in room that is only free then.
+  If the minimap is in the difference, the difference can become the UI mask. If not, it is
+  already in the picture before list A, and the place to look is further up.
 - *UI from the Execute hook.* The Execute hook probably also sees the picture before the UI is drawn, but
   before tone mapping, so its colours would have to be matched to the final picture first.
 - *Better graphics settings.* `CSettingsManager` can be changed live in data-only mode. Stock on
@@ -660,9 +681,9 @@ data-only session starts, which then accepts the hooked upscaler slot and holds 
 - The very first launch has to be repeated once (§6.1).
 - `2.4.3b-fg10` was fg9 plus the measuring of §6.8. `2.4.3b-fg11` has the fix and
   works. `2.4.4-fg12` narrowed the car-shadow rule but flickers along the edges.
-  `2.4.4-fg13` mostly fixes that. `2.4.4-fg14` is fg13 plus the recording of §6.10. Not for a
-  release.
-- Next: read that recording for the UI layer. Still to do: the rest of the flicker (§6.6, fg13),
+  `2.4.4-fg13` mostly fixes that. `2.4.4-fg14` and `2.4.4-fg15` are fg13 plus the tests for the
+  UI layer (§6.10). Not for a release.
+- Next: run fg15 and look at which UI its pictures hold. Still to do: the rest of the flicker (§6.6, fg13),
   then speed in heavy scenes.
 
 ### Merging upstream
