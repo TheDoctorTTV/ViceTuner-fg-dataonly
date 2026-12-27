@@ -2,8 +2,8 @@ name: Frame Generation (fork)
 
 # For this fork only, next to upstream's build.yml, which stays untouched and disabled here.
 #   push to fg-dataonly          -> tests + build, the ELF is attached to the run
-#   "Run workflow" on the branch -> the same, then an alpha or beta pre-release
-# Never marks a release as latest and never touches repo.json.
+#   "Run workflow" on the branch -> the same, then a release: full, or an alpha or beta pre-release
+# Only a full release is marked as latest. Never touches repo.json.
 
 on:
   push:
@@ -15,9 +15,9 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: 'Kind of pre-release'
+        description: 'Kind of release (full = not a pre-release)'
         type: choice
-        options: [alpha, beta]
+        options: [alpha, beta, full]
         default: alpha
       changes:
         description: 'What changed (optional, one line)'
@@ -82,14 +82,22 @@ jobs:
           name: ViceTuner-FrameGen
           path: dist
 
-      - name: Publish the pre-release
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           CHANNEL: ${{ inputs.channel }}
           CHANGES: ${{ inputs.changes }}
         run: |
           VER=$(sed -n 's/^#define TOOL_VERSION "\(.*\)"/\1/p' src/gtavi-unlockfps.c)
-          TAG="v${VER}-${CHANNEL}"
+          if [ "$CHANNEL" = full ]; then
+            TAG="v${VER}"
+            KIND=""
+            FLAGS="--latest"
+          else
+            TAG="v${VER}-${CHANNEL}"
+            KIND=" (${CHANNEL})"
+            FLAGS="--prerelease --latest=false"
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "::error::$TAG is already released. Raise TOOL_VERSION and VT_VERSION first."
             exit 1
@@ -100,5 +108,6 @@ jobs:
             cat .github/frame-generation-release.md
             printf '\nSHA-256 of `%s`:\n`%s`\n' "$(basename "$ELF")" "$(sha256sum "$ELF" | cut -d' ' -f1)"
           } > notes.md
-          gh release create "$TAG" "$ELF" --target "$GITHUB_SHA" --prerelease --latest=false \
-            --title "ViceTuner ${VER} (${CHANNEL}): Frame Generation for retail copies" --notes-file notes.md
+          # shellcheck disable=SC2086  # FLAGS is a list
+          gh release create "$TAG" "$ELF" --target "$GITHUB_SHA" $FLAGS \
+            --title "ViceTuner ${VER}${KIND}: Frame Generation for retail copies" --notes-file notes.md

@@ -739,8 +739,9 @@ stays as it is and disabled here: on `main` it would publish a "latest" release 
 
 - **Push to `fg-dataonly`:** runs the four host tests, builds with `build.sh`, and attaches the
   ELF to the run. Changes to `*.md` files alone do not start it.
-- **Actions → Frame Generation (fork) → Run workflow:** the same, then a pre-release tagged
-  `v<TOOL_VERSION>-alpha` or `-beta`. It refuses a version that is already out, so raise
-  `TOOL_VERSION` and `VT_VERSION` first.
+- **Actions → Frame Generation (fork) → Run workflow:** the same, then a release.
+  `alpha` and `beta` are pre-releases tagged `v<TOOL_VERSION>-alpha` or `-beta`; `full` is a
+  normal release tagged `v<TOOL_VERSION>` and marked as latest. It refuses a tag that is already
+  out, so raise `TOOL_VERSION` and `VT_VERSION` first.
 - The release text is `.github/frame-generation-release.md`. Keep its known problems current.
 - `./build.sh` on a PC does not run the host tests.
