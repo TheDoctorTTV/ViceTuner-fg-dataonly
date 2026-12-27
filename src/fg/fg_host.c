@@ -410,6 +410,7 @@ FG_HOST_TESTABLE int prx_text_mdbg_readable(uint32_t pid, uint64_t start, uint64
 #include <ps5/kernel.h>
 #include "fg_runtime_blob.h"
 #include "fg_data_runtime_blob.h"
+#include "fg_data_shader_blob.h"
 #include "fg_shader_blob.h"
 
 uint64_t sceKernelGetTscFrequency(void);
@@ -809,7 +810,14 @@ int fg_build_syms(uint32_t pid, uint64_t base, uint32_t output_res, struct fg_rt
     if (kernel_dynlib_handle((pid_t)pid, "libSceVideoOut.sprx", &vo_h) != 0 || vo_h == 0)
         return 0;
     fg_syms_videoout(pid, vo_h, syms);
-    return fg_syms_rest(pid, base, syms);
+    if (!fg_syms_rest(pid, base, syms))
+        return 0;
+    /* The same shader, built for this mode. */
+    _Static_assert(sizeof(FG_DATA_SHADER_BLOB) <= sizeof(syms->shader_code), "FG_DATA_SHADER_BLOB is too big");
+    memset(syms->shader_code, 0, sizeof(syms->shader_code));
+    memcpy(syms->shader_code, FG_DATA_SHADER_BLOB, sizeof(FG_DATA_SHADER_BLOB));
+    syms->shader_size = (uint32_t)sizeof(FG_DATA_SHADER_BLOB);
+    return 1;
 }
 
 const uint8_t *fg_data_runtime_blob(size_t *len) {

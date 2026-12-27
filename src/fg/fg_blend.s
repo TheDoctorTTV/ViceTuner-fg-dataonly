@@ -401,6 +401,7 @@ fg_blend_main:
     s_and_b32 s41, s41, 0x380003
     s_cbranch_scc1 .Lbidi_path
 
+.ifndef FG_DATA_ONLY                    /* that mode only draws midpoints, without post effects */
     /* Forward-extrapolated sub-pixel coord qf = clamp(p + d, 0, [max_x, max_y]),
      * split into integer base (x0, y0) in (v10, v11) and bilinear frac (fx, fy) in (v4, v5) */
     v_add_f32 v10, v4, v8
@@ -630,6 +631,8 @@ fg_blend_main:
     v_cndmask_b32 v18, v18, v22, vcc
     v_cndmask_b32 v19, v19, v23, vcc
     s_branch .Lstore
+
+.endif
 
     /* Mode 2 (Smooth): Bidirectional N-1 <-> N interpolation at t = 0.5.
      * Full Guard A (velocity consistency) + Guard B (destination static HUD) +
@@ -871,6 +874,65 @@ fg_blend_main:
     s_cselect_b32 s40, 0x3d75c28f, s40  /* 0.060 */
     v_cmp_gt_f32_e64 s[58:59], s40, v30
     v_cmp_gt_f32_e64 s[76:77], 0x3e19999a, v30 /* 0.15, for a much brighter warp only */
+.ifdef FG_DATA_ONLY
+    /* With carried motion only hold where a shadow can be: just below something that stands
+     * still on screen, like the player's car. Anywhere else a lane line or a letter that passes
+     * over p halfway looks the same: plain ground at p in both real frames. Look up, up left and
+     * up right, 1/64, 1/32 and 1/16 of the width away, for a surface that moves less than a
+     * quarter as far as p and is not much farther away (the road ahead also moves less).
+     * The top strip keeps the old rule for see-through UI. */
+    s_cmp_eq_u32 s78, 0
+    s_cbranch_scc1 .Lnear_done
+    v_cmp_gt_f32_e64 s[46:47], 0x3e99999a, v30 /* 0.3: the car bobs, so its shadow changes */
+    s_mov_b64 s[88:89], 0
+    s_and_b64 s[46:47], s[46:47], vcc
+    s_cbranch_scc0 .Lnear_found
+    v_add_f32_e64 v28, |v8|, |v9|
+    v_mul_f32 v28, 0.25, v28
+    v_mul_f32 v29, 0x3f19999a, v15      /* 0.6 */
+    v_mul_f32 v10, v4, v24
+    v_mul_f32 v11, v5, v25
+    v_cvt_u32_f32 v10, v10
+    v_cvt_u32_f32 v11, v11
+    s_lshr_b32 s74, s36, 6
+    s_mov_b32 s75, 3
+.Lnear_row:
+    v_sub_nc_u32 v13, v11, s74          /* off the grid reads as depth 0: no surface */
+    v_sub_nc_u32 v12, v10, s74
+    s_mov_b32 s79, 3
+.Lnear_col:
+    /* Through the caches (no glc dlc), as this runs for most pixels: nothing writes to the
+     * saved motion and depth before the last pass, and every command buffer starts clean. */
+    image_load v[20:21], v[12:13], s[28:35] dmask:0x3 dim:SQ_RSRC_IMG_2D
+    s_waitcnt vmcnt(0)
+    v_mul_f32 v20, v20, v6
+    v_mul_f32 v21, v21, v7
+    v_add_f32_e64 v20, |v20|, |v21|
+    v_cmp_gt_f32_e64 s[48:49], v28, v20
+    s_and_b64 s[48:49], s[48:49], s[46:47]
+    s_cbranch_scc0 .Lnear_next          /* nothing stands still there: no need for the depth */
+    image_load v22, v[12:13], s[20:27] dmask:0x1 dim:SQ_RSRC_IMG_2D
+    s_waitcnt vmcnt(0)
+    v_cmp_lt_f32_e64 s[50:51], v29, v22
+    s_and_b64 s[48:49], s[48:49], s[50:51]
+    s_or_b64 s[88:89], s[88:89], s[48:49]
+.Lnear_next:
+    v_add_nc_u32 v12, s74, v12
+    s_sub_u32 s79, s79, 1
+    s_cmp_lg_u32 s79, 0
+    s_cbranch_scc1 .Lnear_col
+    s_add_u32 s74, s74, s74
+    s_sub_u32 s75, s75, 1
+    s_cmp_lg_u32 s75, 0
+    s_cbranch_scc1 .Lnear_row
+.Lnear_found:
+    s_lshr_b32 s43, s52, 3
+    v_cmp_gt_u32_e64 s[48:49], s43, v3
+    s_or_b64 s[48:49], s[48:49], s[88:89]
+    s_and_b64 s[58:59], s[58:59], s[48:49]
+    s_and_b64 s[76:77], s[46:47], s[88:89]
+.Lnear_done:
+.endif
 
     /* Parameterized bidirectional scales from s41 (1: t=0.5, 2: t=0.333, 3: t=0.667):
      *   d = 0.5*MV => q_curr = p - scale_c * d, q_prev = p + scale_p * d
@@ -1042,7 +1104,18 @@ fg_blend_main:
     v_mul_f32 v29, s40, v22
     v_add_f32 v29, s43, v29
     v_cmp_ge_f32_e64 s[46:47], v29, v28 /* prev(p+d) same depth layer as p */
+.ifdef FG_DATA_ONLY
+    /* The newer side cannot agree where it lies off the screen: the road right in front of the
+     * camera. Without the older one that strip would not move at all. */
+    s_mov_b64 s[88:89], vcc
+    s_cmp_eq_u32 s78, 0
+    s_cbranch_scc1 .Ledge_done
+    s_or_b64 s[88:89], vcc, s[2:3]
+.Ledge_done:
+    s_and_b64 s[46:47], s[46:47], s[88:89]
+.else
     s_and_b64 s[46:47], s[46:47], vcc
+.endif
     v_min_f32 v22, v15, v23
     v_mul_f32 v22, 0x3f8ccccd, v22      /* 1.1 */
     v_add_f32 v22, s43, v22
@@ -1360,6 +1433,7 @@ fg_blend_main:
 .Lstore:
     s_mov_b64 s[48:49], 0               /* default: no RCAS lane suppression */
 .Lstore_post:
+.ifndef FG_DATA_ONLY
     /* Native PS5 Oberon (gfx1013) Post-Processing Pass (0.000 ms early-out when OFF):
      *   - RCAS / CAS Contrast Adaptive Sharpening (bits[15:8]: 0..100)
      *   - Depth-Based GPU Effects (bits[17:16]: 1 = Foreground-Only RCAS, 2 = Depth Bokeh DoF)
@@ -1635,12 +1709,14 @@ fg_blend_main:
     v_fma_f32 v17, v13, v21, v17
     v_fma_f32 v18, v13, v22, v18
 
+.endif
 .Lstore_final:
     s_waitcnt lgkmcnt(0)
     image_store v[16:19], v[2:3], s[20:27] dmask:0xf dim:SQ_RSRC_IMG_2D glc slc
     s_endpgm
 
-/* ---- Extra passes for data-only mode, run before the main one on the motion grid ---- */
+.ifdef FG_DATA_ONLY
+/* ---- Extra passes for data-only mode, on the motion grid ---- */
 
 /* Runs last. By now the game's motion and depth already belong to the next frame, so they are
  * kept until that frame's turn: motion as it is, depth as half float. */
@@ -1812,3 +1888,4 @@ fg_carry_main:
     s_waitcnt_vscnt null, 0             /* the blend must find it in memory */
 .Lcarry_end:
     s_endpgm
+.endif

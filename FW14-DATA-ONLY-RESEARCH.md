@@ -441,6 +441,34 @@ people, bikes and buildings hold together in turns, and a chain-link fence goes 
 of falling apart. Left: specks around leaves, tree tops in the upper part of the screen,
 doubled compass icons while turning, and near objects while driving (§6.8).
 
+**`2.4.3b-fg11`: motion and depth of the right frame** (ran on the console, see §6.8). A
+recording shows near objects exactly halfway: a pole at x = 863 and 897 in the real frames is at
+879 in the generated one. With that gone, other faults stood out: lane lines, zebra crossings and
+sign letters broke into patches, the shadow under the bumper tore, and the road right at the
+bottom of the screen showed a seam at speed.
+
+**`2.4.3b-fg12`: a narrower car-shadow rule (not run yet)**
+
+- *Cause of the patches.* The shadow rule holds a pixel that looks the same in both real frames
+  while the moved picture brings something else. That is a car shadow, but also plain road that a
+  lane line crosses halfway between the frames.
+- *Now* it only holds just below something that stands still on screen, like the player's car.
+  The shader looks up, up left and up right, at 1/64, 1/32 and 1/16 of the width, for a surface
+  that moves less than a quarter as far and is not much farther away. There it holds a bit more
+  than before, because the car bobs and its shadow changes with it.
+- *Exception.* The top 12.5% of the screen keep the old rule, for see-through UI. Elsewhere such
+  UI may ghost a little more than in fg11.
+- *Bottom edge.* Where the newer side lies off the screen it cannot confirm the older one. The
+  older one now counts there without it.
+- *Left.* Lane lines still break right next to the car or the player, inside that range.
+- *Two shaders,* like the two runtimes: `FG_DATA_ONLY` leaves out Low-Latency and the post
+  effects, which made room, and holds the extra passes. Normal mode's shader is what it was
+  without those passes. Classic Method is unchanged.
+
+Simulated with new scenes (lane lines, zebra, sign text, a bobbing car; wrong pixels per 1000,
+fg11 to fg12): average 94 to 23, shadow while driving 194 to 9. The 26 older scenes: MOTION 2x
+13.5 to 12.3, Smooth 2x 7.2 to 6.7. UI text over moving objects got slightly worse (2 to 9).
+
 **Still open:**
 
 1. The UI. The shader sees only the finished picture and guesses at UI from still pixels
@@ -504,7 +532,7 @@ millisecond, in nine runs of 0.6 s. Typical times after a submit:
 - The probe also saved strips of the textures, but GTA's motion and depth are stored compressed,
   so they could not be laid over the pictures. Only the times are proof, not the content.
 
-**`2.4.3b-fg11`: use the data one frame later (not run yet).** When the passes for N run, motion
+**`2.4.3b-fg11`: use the data one frame later (ran on the console, works).** When the passes for N run, motion
 and depth of N+1 are complete. A fourth dispatch, `fg_save_main`, saves them, and the passes read
 what was saved one frame earlier:
 
@@ -549,6 +577,12 @@ The other tool is comparing frames of a 60 FPS recording: every second one is ge
   that. The same turn through both would make a good comparison.
 - *Sharpening (RCAS) stays off.* At 60 Hz only generated frames would get it, so the picture
   would alternate at 30 Hz (§6.7).
+- *UI layer through the HUD.* GTA draws its UI with Scaleform. The mod menu "map" by tzc also
+  works on a retail copy by swapping data pointers, and draws its menu through that UI: it swaps
+  the vtable slot at `0xa226ec0` (01.003.001), called for the HUD movie. That slot looks like the
+  movie's update, not its drawing. Following data pointers from there to Scaleform's renderer
+  could show where the UI starts in the command buffer. A copy of the picture from just before
+  it would tell exactly what is UI. Untested; the copy needs memory too.
 - *UI layer.* The Execute hook probably also sees the picture before the UI is drawn, but
   before tone mapping, so its colours would have to be matched to the final picture first.
 - *Better graphics settings.* `CSettingsManager` can be changed live in data-only mode. Stock on
@@ -566,8 +600,9 @@ data-only session starts, which then accepts the hooked upscaler slot and holds 
 
 - Tested on one console only (see the top). Base PS5 only.
 - The very first launch has to be repeated once (§6.1).
-- `2.4.3b-fg10` was fg9 plus the measuring of §6.8. `2.4.3b-fg11` has the fix, not run yet.
-- Next: see what is left of the ghosts, then the leftovers in §6.6.
+- `2.4.3b-fg10` was fg9 plus the measuring of §6.8. `2.4.3b-fg11` has the fix and
+  works. `2.4.3b-fg12` narrows the car-shadow rule, not run yet.
+- Next: see how fg12 looks, then the UI layer (§6.10).
 
 ### Building and releasing
 

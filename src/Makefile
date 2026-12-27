@@ -71,6 +71,16 @@ fg_shader_blob.h: fg/fg_blend.s
 	  echo '};'; } > $@
 	rm -f fg_blend.o fg_blend.bin
 
+# For data-only mode: without the modes and post effects it does not have, with its extra passes.
+fg_data_shader_blob.h: fg/fg_blend.s
+	$(GPU_AS) -x assembler --target=amdgcn-amd-amdhsa -mcpu=gfx1013 -mwavefrontsize64 -Wa,-defsym,FG_DATA_ONLY=1 -c fg/fg_blend.s -o fg_data_blend.o
+	$(GPU_OBJCOPY) -O binary -j .text fg_data_blend.o fg_data_blend.bin
+	{ echo '/* Auto-generated from fg/fg_blend.s (PS5 Oberon gfx1013, FG_DATA_ONLY) */'; \
+	  echo 'static const uint8_t FG_DATA_SHADER_BLOB[] = {'; \
+	  od -An -tx1 -v fg_data_blend.bin | awk '{ for (i=1; i<=NF; i++) printf "0x%s,", $$i; printf "\n"; }'; \
+	  echo '};'; } > $@
+	rm -f fg_data_blend.o fg_data_blend.bin
+
 vt_ui_blob.h: ../ui/index.html
 	{ echo '/* Auto-generated from ui/index.html */'; \
 	  echo 'static const uint8_t VT_UI_HTML[] = {'; \
@@ -83,13 +93,13 @@ vt_icon_data.h: ../assets/icon0.png
 	  od -An -tx1 -v ../assets/icon0.png | awk '{ for (i=1; i<=NF; i++) printf "0x%s,", $$i; printf "\n"; }'; \
 	  echo '};'; } > $@
 
-gtavi: fg_runtime_blob.h fg_data_runtime_blob.h lfc_runtime_blob.h fg_shader_blob.h vt_ui_blob.h vt_icon_data.h
+gtavi: fg_runtime_blob.h fg_data_runtime_blob.h lfc_runtime_blob.h fg_shader_blob.h fg_data_shader_blob.h vt_ui_blob.h vt_icon_data.h
 	$(CC) $(CFLAGS) -o "$(ELF)" $(CORE_SRCS) $(VT_SRCS) $(VT_LIBS)
 
 send: gtavi
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) "$(ELF)"
 
 clean:
-	rm -f "$(ELF)" gtavi-unlockfps.elf fg_runtime.o fg_runtime.elf fg_runtime.bin fg_runtime_blob.h fg_data_runtime.o fg_data_runtime.elf fg_data_runtime.bin fg_data_runtime_blob.h fg_blend.o fg_blend.bin fg_shader_blob.h vt_ui_blob.h vt_icon_data.h lfc_runtime.o lfc_runtime.elf lfc_runtime.bin lfc_runtime_blob.h
+	rm -f "$(ELF)" gtavi-unlockfps.elf fg_runtime.o fg_runtime.elf fg_runtime.bin fg_runtime_blob.h fg_data_runtime.o fg_data_runtime.elf fg_data_runtime.bin fg_data_runtime_blob.h fg_blend.o fg_blend.bin fg_shader_blob.h fg_data_blend.o fg_data_blend.bin fg_data_shader_blob.h vt_ui_blob.h vt_icon_data.h lfc_runtime.o lfc_runtime.elf lfc_runtime.bin lfc_runtime_blob.h
 
 .PHONY: all gtavi send clean

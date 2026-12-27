@@ -2,6 +2,7 @@
 src/fg_runtime_blob.h
 src/fg_data_runtime_blob.h
 src/fg_shader_blob.h
+src/fg_data_shader_blob.h
 src/lfc_runtime_blob.h
 src/vt_ui_blob.h
 src/vt_icon_data.h
