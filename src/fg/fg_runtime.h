@@ -23,8 +23,9 @@
 #define FG_ENTRY_PAD_READ        0x38u
 #define FG_ENTRY_SUBMIT_DCB      0x40u
 #define FG_ENTRY_DCB_SET_FLIP    0x48u
-#define FG_ENTRY_UI_WAIT         0x50u  /* the data-only runtime alone has these two */
+#define FG_ENTRY_UI_WAIT         0x50u  /* the data-only runtime alone has these three */
 #define FG_ENTRY_UI_RELEASE      0x58u
+#define FG_ENTRY_UI_ACQUIRE      0x60u
 
 /* FG_RT_BASE_MAGIC is embedded as a 64-bit immediate (movabsq) in fg_runtime.c
  * and lfc_runtime.c and patched by the host to eboot.bin's 64-bit map base
@@ -77,28 +78,52 @@
 /* Motion was complete 4 to 8 ms after the picture in every frame measured. */
 #define FG_MOTION_READY_US     9000u
 
-/* The end of a GTA frame, all in its main command buffer (FW14-DATA-ONLY-RESEARCH.md, 6.10):
- *   DcbWaitUntilSafeForRendering, the finished scene goes into the display buffer,
- *   CbReleaseMem (a barrier),     the UI goes on top of it,
- *   CbReleaseMem (a barrier),     SetFlip.
- * When asked to, the runtime puts a dispatch of its own in front of each of the two barriers. */
-#define FG_UI_PGM              0x1900u     /* in shader_code */
+/* The UI mask (data-only mode; FW14-DATA-ONLY-RESEARCH.md, 6.10). The end of a GTA frame, all in
+ * its main command buffer:
+ *   DcbWaitUntilSafeForRendering
+ *   DcbAcquireMem on the display buffer, then the finished scene goes into it
+ *   CbReleaseMem (a barrier)             <- fg_ui_clean goes in front of this one
+ *   the UI goes on top
+ *   DcbSetFlip                           <- fg_ui_mask goes in front of this one
+ * There can be other barriers before that DcbAcquireMem (seen with a blurred background).
+ * The data goes where the 2560x1440 motion grid leaves room free, so only with that size and a
+ * 3840x2160 picture. One mask per display buffer: it lives exactly as long as its picture. */
 #define FG_UI_OFF              0x6000ull   /* struct fg_ui, from FG_SCRATCH_OFF */
-#define FG_UI_DESC_OFF         0x7000ull   /* 4 x 256 B: what fg_ui_main reads, [step][buffer] */
-#define FG_UI_LABEL_OFF        0x7400ull   /* 4 x 64 B: written by the GPU: [step] ready, [2 + step] done */
-#define FG_UI_DW               66u         /* the commands of one dispatch */
+#define FG_UI_LABEL_OFF        0x6f00ull   /* 2 x 64 B, written by the GPU: this step may start */
+#define FG_UI_DESC_OFF         0x7000ull   /* 4 x 256 B, [step][buffer], see fg_ui.s */
+#define FG_UI_SHADER_OFF       0x8000ull   /* fg_ui.s */
+#define FG_UI_SHADER_MAX       0x1000u
+#define FG_UI_MASK_PGM         0x400u
+#define FG_UI_FREE_A           0x04e10000u /* from the buffer: 2 MB less 64 KB behind the saved motion */
+#define FG_UI_FREE_B           0x03e10000u /* the same behind the splat buffer */
+#define FG_UI_FREE_BYTES       0x001f0000u
+#define FG_UI_CLEAN_A          (1920u * 1058u) /* of the 1080 lines are in A, the rest starts B */
+#define FG_UI_MASK_BYTES       (240u * 270u * 8u)
+#define FG_UI_MASK_OFF(buf)    (FG_UI_FREE_B + 0x10000u + (buf) * 0x80000u)
+#define FG_UI_DW               60u         /* the commands of one step */
+#define FG_UI_SEQ_AT_1         7u          /* where its number goes */
+#define FG_UI_SEQ_AT_2         14u
 struct fg_ui {
-    uint64_t fn_wait, fn_release, fn_nop;  /* the real functions; set before the hooks go in */
-    uint64_t dcb;              /* GTA's command buffer, while arm is 2 */
-    uint32_t arm;              /* the host sets 1; 2 = in this frame; 3 = both are in */
-    uint32_t step;             /* barriers seen */
-    uint32_t buf;              /* the display buffer GTA waited for, and ... */
-    uint32_t flip;             /* ... the one it then showed; ~0 = not yet */
-    uint32_t nop[2];           /* first dword of what sceAgcCbNop gave us */
-    uint64_t from[2];          /* where GTA called the barriers from */
+    uint64_t fn_wait, fn_release, fn_acquire, fn_nop; /* the real ones; set before the hooks go in */
+    uint64_t pic[2];           /* the display buffers the commands are made for */
+    uint64_t dcb;              /* GTA's main command buffer, while step is not 0 */
+    uint32_t on;               /* set by the host when all the rest is */
+    uint32_t step;             /* 1 = waiting for the scene, 2 = its copy is in, 0 = neither */
+    uint32_t buf;              /* the display buffer of this frame */
+    uint32_t seen;             /* it was acquired, so the scene comes next */
+    uint32_t arg;              /* which argument of DcbAcquireMem says so; 0 = not found yet */
+    uint32_t seq;
+    uint32_t hist;             /* bit 0: the last frame has a mask, bit 1: the one before too */
+    uint32_t frames, masked;   /* counters for the log */
+    uint32_t nop;              /* first dword of what sceAgcCbNop gave us last */
+    uint32_t slot[4];          /* hist, for each held frame */
     uint32_t cmd[2][2][FG_UI_DW]; /* [step][buffer] */
 };
-_Static_assert(FG_UI_OFF + sizeof(struct fg_ui) <= FG_UI_DESC_OFF, "fg_ui");
+_Static_assert(FG_UI_OFF + sizeof(struct fg_ui) <= FG_UI_LABEL_OFF, "fg_ui");
+_Static_assert(FG_UI_CLEAN_A <= FG_UI_FREE_BYTES && 1920u * 1080u - FG_UI_CLEAN_A <= 0x10000u &&
+               FG_UI_MASK_BYTES <= 0x80000u && 0x110000u <= FG_UI_FREE_BYTES, "UI data");
+_Static_assert(FG_UI_FREE_A == FG_BUF3_OFF + FG_SAVED_MOTION_OFF + 2560u * 1440u * 4u &&
+               FG_UI_FREE_B == FG_BUF3_OFF + 2u * FG_HIST_BYTES + 2560u * 1440u * 4u, "free room");
 
 #ifdef FG_DATA_ONLY
 #define FG_BUF_BYTES           0x05000000u

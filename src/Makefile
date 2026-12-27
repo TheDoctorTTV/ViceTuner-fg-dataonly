@@ -17,7 +17,7 @@ TOOL_VERSION := $(shell sed -n 's/^\#define TOOL_VERSION "\(.*\)"/\1/p' gtavi-un
 ELF := ViceTuner_v$(TOOL_VERSION).elf
 
 CFLAGS := -Wall -Wextra -Werror -Os -I. -Icore -Ifg -Ilfc -Ivt
-CORE_SRCS := gtavi-unlockfps.c core/build_profile.c core/ps5_sys.c core/ptwalk.c core/data_mem.c core/data_fg.c core/data_probe.c core/force120_host.c core/heap_patch.c fg/fg_host.c lfc/lfc_host.c
+CORE_SRCS := gtavi-unlockfps.c core/build_profile.c core/ps5_sys.c core/ptwalk.c core/data_mem.c core/data_fg.c core/data_ui.c core/force120_host.c core/heap_patch.c fg/fg_host.c lfc/lfc_host.c
 VT_SRCS := vt/vt_bridge.c vt/vt_config.c vt/vt_web.c vt/vt_timecycle.c vt/vt_camera.c vt/vt_antidowngrade.c vt/vt_mediatile.c
 VT_LIBS := -lSceIpmi -lSceAppInstUtil -lSceUserService -lSceSystemService -lSceVideoOut -lSceRegMgr
 FG_CFLAGS := -Oz -fPIE -ffreestanding -fno-stack-protector -fomit-frame-pointer \
@@ -81,6 +81,16 @@ fg_data_shader_blob.h: fg/fg_blend.s
 	  echo '};'; } > $@
 	rm -f fg_data_blend.o fg_data_blend.bin
 
+# The two passes that find the UI, also for data-only mode only.
+fg_ui_shader_blob.h: fg/fg_ui.s
+	$(GPU_AS) -x assembler --target=amdgcn-amd-amdhsa -mcpu=gfx1013 -mwavefrontsize64 -c fg/fg_ui.s -o fg_ui.o
+	$(GPU_OBJCOPY) -O binary -j .text fg_ui.o fg_ui.bin
+	{ echo '/* Auto-generated from fg/fg_ui.s (PS5 Oberon gfx1013) */'; \
+	  echo 'static const uint8_t FG_UI_SHADER_BLOB[] = {'; \
+	  od -An -tx1 -v fg_ui.bin | awk '{ for (i=1; i<=NF; i++) printf "0x%s,", $$i; printf "\n"; }'; \
+	  echo '};'; } > $@
+	rm -f fg_ui.o fg_ui.bin
+
 vt_ui_blob.h: ../ui/index.html
 	{ echo '/* Auto-generated from ui/index.html */'; \
 	  echo 'static const uint8_t VT_UI_HTML[] = {'; \
@@ -93,13 +103,13 @@ vt_icon_data.h: ../assets/icon0.png
 	  od -An -tx1 -v ../assets/icon0.png | awk '{ for (i=1; i<=NF; i++) printf "0x%s,", $$i; printf "\n"; }'; \
 	  echo '};'; } > $@
 
-gtavi: fg_runtime_blob.h fg_data_runtime_blob.h lfc_runtime_blob.h fg_shader_blob.h fg_data_shader_blob.h vt_ui_blob.h vt_icon_data.h
+gtavi: fg_runtime_blob.h fg_data_runtime_blob.h lfc_runtime_blob.h fg_shader_blob.h fg_data_shader_blob.h fg_ui_shader_blob.h vt_ui_blob.h vt_icon_data.h
 	$(CC) $(CFLAGS) -o "$(ELF)" $(CORE_SRCS) $(VT_SRCS) $(VT_LIBS)
 
 send: gtavi
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) "$(ELF)"
 
 clean:
-	rm -f "$(ELF)" gtavi-unlockfps.elf fg_runtime.o fg_runtime.elf fg_runtime.bin fg_runtime_blob.h fg_data_runtime.o fg_data_runtime.elf fg_data_runtime.bin fg_data_runtime_blob.h fg_blend.o fg_blend.bin fg_shader_blob.h fg_data_blend.o fg_data_blend.bin fg_data_shader_blob.h vt_ui_blob.h vt_icon_data.h lfc_runtime.o lfc_runtime.elf lfc_runtime.bin lfc_runtime_blob.h
+	rm -f "$(ELF)" gtavi-unlockfps.elf fg_runtime.o fg_runtime.elf fg_runtime.bin fg_runtime_blob.h fg_data_runtime.o fg_data_runtime.elf fg_data_runtime.bin fg_data_runtime_blob.h fg_blend.o fg_blend.bin fg_shader_blob.h fg_data_blend.o fg_data_blend.bin fg_data_shader_blob.h fg_ui.o fg_ui.bin fg_ui_shader_blob.h vt_ui_blob.h vt_icon_data.h lfc_runtime.o lfc_runtime.elf lfc_runtime.bin lfc_runtime_blob.h
 
 .PHONY: all gtavi send clean

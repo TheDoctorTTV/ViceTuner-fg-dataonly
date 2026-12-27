@@ -1,7 +1,7 @@
 /* data_fg.c -- Frame Generation for data-only mode (see data_fg.h). */
 #include "data_fg.h"
 #include "build_profile.h"
-#include "data_probe.h"
+#include "data_ui.h"
 #include "fg_host.h"
 #include "fg_runtime.h"
 #include "fg_sched.h"
@@ -22,7 +22,6 @@
 #define STUB_LEN      64u
 #define STUBS_MAX     6u
 #define SYMS_OFF      0x100u
-#define MEASURE       1         /* data_probe.c tests how much of the UI can be told apart */
 #define SLOTS         DATA_FG_IMPORTS
 #define INSTALL_MS    15000u
 #define SYMS_TRIES    20u
@@ -48,7 +47,7 @@ static struct {
     enum data_fg_state st;
     int in_game;            /* the hooks are set */
     int adopt;              /* look for a runtime an earlier payload left in the game */
-    int installed;          /* this payload put the runtime in, so with what data_probe.c needs */
+    int installed;          /* this payload put the runtime in, so with what data_ui.c needs */
     unsigned long until, next_ms, last_ms, summary_ms;
     unsigned syms_tries, late_tries;
     int setflip_ok, reg_seen;
@@ -85,7 +84,7 @@ static uint8_t g_page[PAGE], g_code[PAGE];
 
 void data_fg_begin(int want, int fresh_launch, int memory_ok) {
     memset(&g, 0, sizeof(g));
-    data_probe_begin();
+    data_ui_begin();
     g.adopt = !fresh_launch;
     if (!want || !fresh_launch)
         return;
@@ -652,6 +651,7 @@ static void summary(uint32_t pid, const struct fg_rt_ctx *c) {
 }
 
 static void watch(uint32_t pid, uint64_t base, unsigned long now) {
+    const struct data_ui_target ui = { pid, base, base + vt_profile_get()->fg_rt_ctx_rva, code_page(base) };
     struct fg_rt_ctx c;
     enum data_fg_state was = g.st;
 
@@ -710,11 +710,10 @@ static void watch(uint32_t pid, uint64_t base, unsigned long now) {
     } else if (g.summary_ms && now >= g.summary_ms) {
         g.summary_ms = now + SUMMARY_MS;
         summary(pid, &c);
+        data_ui_log(&ui);
     }
-    if (MEASURE && g.st == DATA_FG_ACTIVE && g.installed && g.setflip_ok) {
-        const struct data_probe_target t = { pid, base, base + vt_profile_get()->fg_rt_ctx_rva, code_page(base) };
-        data_probe_tick(&t, now);
-    }
+    if (g.st == DATA_FG_ACTIVE && g.installed && g.setflip_ok)
+        data_ui_tick(&ui, now);
 }
 
 static void adopt(uint32_t pid, uint64_t base) {

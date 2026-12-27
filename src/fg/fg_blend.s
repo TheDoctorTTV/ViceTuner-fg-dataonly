@@ -19,6 +19,7 @@
  *     +0x94: with fg_save_main: offset of the game's own motion and depth T#, 0 = nothing to save.
  *            The T# at +0x60 and +0xe0 are then what it saved one frame earlier.
  *     +0xcc: shader flags, see fg_shader_flags()
+ *     +0xd0: data-only mode: offsets of the UI masks (fg_ui.s) of curr and prev, 0 = none
  *   s2     = workgroup_id_x
  *   s3     = workgroup_id_y
  *   v0     = local_id_x (0..7)
@@ -72,6 +73,13 @@ fg_blend_main:
     s_branch .Lstore
 .Lfg_start:
     s_mov_b32 s70, 0x3cb43958           /* 0.022: foreground cutoff & HUD strip threshold */
+.ifdef FG_DATA_ONLY
+    /* With the masks nothing about UI has to be guessed: s[102:103] is set for all pixels then. */
+    s_load_dwordx2 s[104:105], s[0:1], 0xd0 glc dlc
+    s_waitcnt lgkmcnt(0)
+    s_cmp_lg_u32 s104, 0
+    s_cselect_b64 s[102:103], -1, 0
+.endif
 
     /* Static pixel / HUD check: diff_p = |curr.r-prev.r| + |curr.g-prev.g| + |curr.b-prev.b| */
     s_mov_b32 s44, 0x7fffffff
@@ -81,6 +89,10 @@ fg_blend_main:
     v_add_f32_e64 v27, |v24|, |v25|
     v_add_f32_e64 v27, v27, |v26|
     v_mov_b32 v30, v27                  /* save diff_p = |curr(p) - prev(p)| for Guard D */
+.ifdef FG_DATA_ONLY
+    s_cmp_lg_u32 s104, 0
+    s_cbranch_scc1 .Lstroke_done
+.endif
 
     /* Enhanced MOTION: compare screen-space RGB strokes across frames.
      * Sample two pixels away along each axis inside the same 8x8 tile.
@@ -235,6 +247,7 @@ fg_blend_main:
     image_load v[8:9], v[10:11], s[28:35] dmask:0x3 dim:SQ_RSRC_IMG_2D glc dlc
     s_waitcnt vmcnt(0)
 
+.ifndef FG_DATA_ONLY
     /* Record raw (mvx, mvy) at (1600, 1000) to desc_va+0xd0: run_atw() reads it back */
     v_cmp_eq_u32_e64 s[46:47], 1600, v2
     v_cmp_eq_u32_e64 s[48:49], 1000, v3
@@ -246,6 +259,7 @@ fg_blend_main:
     s_waitcnt_vscnt null, 0             /* retire store before restoring EXEC (gfx1013 VMEM->SALU hazard) */
 .Lskip_dbg1:
     s_mov_b64 exec, s[48:49]
+.endif
 
     /* Convert internal-res pixel MV (RG16F) to half-frame output pixel offset:
      * dx = mvx * (half_out_w / vel_w), dy = mvy * (half_out_h / vel_h) */
@@ -316,6 +330,27 @@ fg_blend_main:
     s_or_b64 vcc, vcc, s[46:47]
 
     s_mov_b64 s[82:83], vcc             /* unchanged, for the carry step below */
+
+.ifdef FG_DATA_ONLY
+    s_cmp_eq_u32 s104, 0
+    s_cbranch_scc1 .Lno_mask_at_p
+    s_add_u32 s40, s39, 1
+    s_lshr_b32 s40, s40, 4              /* 16x8 pixels each */
+    v_lshrrev_b32 v10, 4, v2            /* the mask as it is: held only where there is UI */
+    v_lshrrev_b32 v11, 3, v3
+    v_mad_u32_u24 v10, v11, s40, v10
+    v_lshl_add_u32 v10, v10, 3, s104
+    global_load_dword v10, v10, s[0:1] glc dlc
+    v_bfe_u32 v11, v3, 1, 2
+    v_bfe_u32 v12, v2, 1, 3
+    v_lshl_or_b32 v11, v11, 3, v12
+    s_waitcnt vmcnt(0)
+    v_bfe_u32 v10, v10, v11, 1
+    v_cmp_ne_u32 vcc, 0, v10
+    s_mov_b64 s[82:83], 0
+    s_branch .Lheld_known
+.Lno_mask_at_p:
+.endif
 
     /* Plain sky does not change between frames either. Where it looks like p on both sides
      * along the motion, this is flat background and not UI: keep its motion, so an object that
@@ -409,6 +444,7 @@ fg_blend_main:
     v_max_u32 v26, v26, v27
     v_cmp_gt_u32_e64 s[46:47], 48, v26
     s_or_b64 vcc, vcc, s[46:47]
+.Lheld_known:
     s_mov_b64 s[80:81], vcc             /* held: UI, minimap or reticle */
     v_cndmask_b32 v8, v8, v14, vcc
     v_cndmask_b32 v9, v9, v14, vcc
@@ -981,6 +1017,7 @@ fg_blend_main:
     v_cmp_gt_u32_e64 s[48:49], s90, v3
     v_cmp_gt_u32_e64 s[50:51], s91, v34
     s_and_b64 s[48:49], s[48:49], s[50:51]
+    s_andn2_b64 s[48:49], s[48:49], s[102:103]
     s_or_b64 s[48:49], s[48:49], s[88:89]
     s_and_b64 s[58:59], s[58:59], s[48:49]
     v_cmp_gt_f32_e64 s[46:47], 0x3e99999a, v30
@@ -1178,6 +1215,39 @@ fg_blend_main:
 
     /* Guard C: a side that lands inside the minimap or center reticle counts as out of
      * bounds, so the other side can still fill the pixel. */
+.ifdef FG_DATA_ONLY
+    s_cmp_eq_u32 s104, 0
+    s_cbranch_scc1 .Lno_mask_at_q
+    s_add_u32 s50, s39, 1
+    s_lshr_b32 s50, s50, 4
+    s_add_u32 s40, s104, 4              /* a side that lands on UI does. The grown masks, as the */
+    s_add_u32 s43, s105, 4              /* pixels next to it are read as well */
+    v_lshrrev_b32 v26, 4, v12
+    v_lshrrev_b32 v27, 3, v13
+    v_mad_u32_u24 v26, v27, s50, v26
+    v_lshl_add_u32 v26, v26, 3, s40
+    v_lshrrev_b32 v28, 4, v10
+    v_lshrrev_b32 v29, 3, v11
+    v_mad_u32_u24 v28, v29, s50, v28
+    v_lshl_add_u32 v28, v28, 3, s43
+    global_load_dword v26, v26, s[0:1] glc dlc
+    global_load_dword v28, v28, s[0:1] glc dlc
+    v_bfe_u32 v27, v13, 1, 2
+    v_bfe_u32 v34, v12, 1, 3
+    v_lshl_or_b32 v27, v27, 3, v34
+    v_bfe_u32 v29, v11, 1, 2
+    v_bfe_u32 v34, v10, 1, 3
+    v_lshl_or_b32 v29, v29, 3, v34
+    s_waitcnt vmcnt(0)
+    v_bfe_u32 v26, v26, v27, 1
+    v_bfe_u32 v28, v28, v29, 1
+    v_cmp_ne_u32_e64 s[46:47], 0, v26
+    v_cmp_ne_u32_e64 s[48:49], 0, v28
+    s_or_b64 s[2:3], s[2:3], s[46:47]
+    s_or_b64 s[60:61], s[60:61], s[48:49]
+    s_branch .Lguard_c_done
+.Lno_mask_at_q:
+.endif
     v_cmp_gt_u32_e64 s[46:47], s54, v12 /* xc < hud_mm_x */
     v_cmp_lt_u32_e64 s[48:49], s55, v13 /* yc > hud_mm_y */
     s_and_b64 s[46:47], s[46:47], s[48:49]
@@ -1196,6 +1266,7 @@ fg_blend_main:
     v_max_u32 v26, v26, v27
     v_cmp_gt_u32_e64 s[48:49], 48, v26
     s_or_b64 s[60:61], s[60:61], s[48:49]
+.Lguard_c_done:
 
     /* Guard A (Velocity Consistency) + Dual Depth Disocclusion Guard at q_curr & q_prev */
     v_cvt_f32_u32 v28, v12
@@ -1352,6 +1423,9 @@ fg_blend_main:
     v_max3_f32 v6, |v6|, |v7|, |v8|
     v_cmp_gt_f32_e64 s[48:49], s70, v6
     s_or_b64 s[46:47], s[46:47], s[48:49]
+.ifdef FG_DATA_ONLY
+    s_or_b64 s[46:47], s[46:47], s[102:103] /* the mask has already said it is not UI */
+.endif
     s_and_b64 vcc, vcc, s[46:47]
     s_and_b64 s[64:65], s[64:65], s[46:47] /* never drag UI along */
     s_or_b64  s[46:47], vcc, s[64:65]
@@ -1429,6 +1503,9 @@ fg_blend_main:
     v_max3_f32 v12, |v12|, |v13|, |v14|
     v_cmp_gt_f32_e64 s[48:49], s70, v12
     s_or_b64 s[46:47], s[46:47], s[48:49]
+.ifdef FG_DATA_ONLY
+    s_or_b64 s[46:47], s[46:47], s[102:103]
+.endif
     s_and_b64 s[86:87], s[86:87], s[46:47]
     s_and_b64 s[50:51], s[50:51], s[46:47]
 
@@ -1986,46 +2063,6 @@ fg_blend_main:
     s_endpgm
 
 .ifdef FG_DATA_ONLY
-/* Runs inside GTA's own command buffer, just before and just after it puts the UI on the picture
- * (fg_ui_release() in fg_runtime.c). Keeps the brightness of every second pixel of every second
- * line, one byte each: 1920 x 1056, from line 48 on, one thread for four of them.
- *   s[0:1]: +0x00 T# of the display buffer, +0x20 u64 where to store */
-.org 0x1900                          /* FG_UI_PGM */
-fg_ui_main:
-    s_load_dwordx8 s[4:11],  s[0:1], 0x00 glc dlc
-    s_load_dwordx2 s[12:13], s[0:1], 0x20 glc dlc
-    s_lshl_b32 s2, s2, 3
-    s_lshl_b32 s3, s3, 3
-    s_mov_b32 s14, 0x42987d71           /* 255 * 0.299 */
-    s_mov_b32 s15, 0x4315af5c           /* 255 * 0.587 */
-    s_mov_b32 s16, 0x41e88f5c           /* 255 * 0.114 */
-    v_add_nc_u32 v2, s2, v0
-    v_add_nc_u32 v3, s3, v1
-    v_mov_b32 v4, 0x1e0                 /* 480 dwords in a line */
-    v_mad_u32_u24 v4, v3, v4, v2
-    v_lshlrev_b32 v4, 2, v4
-    v_lshlrev_b32 v5, 3, v2
-    v_add_nc_u32 v6, 24, v3
-    v_lshlrev_b32 v6, 1, v6
-    v_mov_b32 v10, 0
-    s_waitcnt lgkmcnt(0)
-.irp shift, 0, 8, 16, 24
-    image_load v[7:9], v[5:6], s[4:11] dmask:0x7 dim:SQ_RSRC_IMG_2D glc dlc
-    s_waitcnt vmcnt(0)
-    v_mul_f32 v7, s14, v7
-    v_mul_f32 v8, s15, v8
-    v_mul_f32 v9, s16, v9
-    v_add_f32 v7, v7, v8
-    v_add_f32 v7, v7, v9
-    v_add_f32 v7, 0.5, v7
-    v_cvt_u32_f32 v7, v7
-    v_lshl_or_b32 v10, v7, \shift, v10
-    v_add_nc_u32 v5, 2, v5
-.endr
-    global_store_dword v4, v10, s[12:13]
-    s_waitcnt_vscnt null, 0
-    s_endpgm
-
 /* ---- Extra passes for data-only mode, on the motion grid ---- */
 
 /* Runs last. By now the game's motion and depth already belong to the next frame, so they are

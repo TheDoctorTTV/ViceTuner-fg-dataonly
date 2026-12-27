@@ -601,7 +601,7 @@ Simulated with textures one frame ahead, as on the console (wrong pixels per 100
 scenes full of near and fast objects): MOTION 2x 184.5 with fg9, 13.5 with fg11. Smooth 2x 180.6
 and 7.2. fg11 gives exactly what fg9 gave with textures of the right frame.
 
-`MEASURE` in `data_fg.c` switches `data_probe.*` on and off. Delete both before a pull request. Then see which rules of §6.6 are still needed.
+`data_probe.*` is gone since fg16; fg10, fg14 and fg15 have it in the git history. Still to do: see which rules of §6.6 are still needed.
 
 ### 6.9 How the shader is tested without the console
 
@@ -648,20 +648,54 @@ The other tool is comparing frames of a 60 FPS recording: every second one is ge
   0x98034), so the menu is in that layer. With only the minimap on screen, as far as known, the
   layer got no draws at all, and nothing else that looks like the minimap turned up either. The
   tables that name textures and targets were not saved, so those files cannot settle it.
-  **`2.4.4-fg15` tests it with pictures (not run yet).** The picture is that of fg13. For a moment
-  GTA's import slots for `DcbWaitUntilSafeForRendering` and `CbReleaseMem` go through the runtime
-  (`fg_hook_ui_wait`, `fg_hook_ui_release`). The first one notes GTA's command buffer. At the
-  next two barriers in that buffer the runtime asks `sceAgcCbNop` for room and puts its own
-  commands there: flush what was drawn, wait, one dispatch of `fg_ui_main`, which keeps the
-  brightness of every second pixel of every second line. If what comes back is not exactly a NOP
-  packet, nothing is put there. The game is not stopped. 20 seconds after the first generated
-  frame and then every 15 seconds, eight times, `data_probe.c` saves the pictures from before and
-  after the UI step to `/data/vicetuner/fg_ui_1.bin` to `_8.bin` (48 bytes, then twice 1920x1056
-  bytes, from line 48 of the picture on, 4 MB each) and shows a notification. The log lines start
-  with `fg_ui:` and already say how much the UI step changed, and where. Needs 3840x2160 with
-  2560x1440 motion, because the two pictures sit in room that is only free then.
-  If the minimap is in the difference, the difference can become the UI mask. If not, it is
-  already in the picture before list A, and the place to look is further up.
+  **What `2.4.4-fg15` showed.** For a moment GTA's import slots for
+  `DcbWaitUntilSafeForRendering` and `CbReleaseMem` went through the runtime, which put commands
+  of its own into GTA's command buffer (room from `sceAgcCbNop`) at the next two barriers, to
+  keep the brightness of the picture there. Eight pairs of pictures, no crash, no skipped frame:
+
+  - Every pair has a copy without any UI. Minimap, compass, labels, weapon wheel, radio, pause
+    menu and mod menu are all drawn after list A.
+  - With the mod menu open the two copies were the same to the bit outside the menu.
+  - Counting barriers is not enough. With a blurred background (weapon wheel, pause, radio) one
+    more comes before list A, and the display buffer still holds an old frame there.
+  - With the minimap on screen the UI takes several passes between list A and the flip.
+
+  **`2.4.4-fg16` uses it: the UI mask (not run yet).** Three import slots now stay hooked:
+
+  ```
+  DcbWaitUntilSafeForRendering     fg_hook_ui_wait     notes the command buffer and the picture
+  DcbAcquireMem on that picture    fg_ui_acquire       list A comes next
+  CbReleaseMem, the first after it fg_ui_release       puts fg_ui_clean in front of it
+  ... UI ...
+  DcbSetFlip                       ui_frame_done       puts fg_ui_mask in front of it
+  ```
+
+  `fg_ui_clean` (`fg/fg_ui.s`) keeps the brightness of every 2x2 pixels in a byte. `fg_ui_mask`
+  compares it with the finished frame; more than 2.5 of 255 apart is UI. It writes one bit per
+  2x2, once as it is with small holes closed, once grown by one all around. There is one mask per
+  display buffer, so it lives as long as its picture. The blend holds a pixel where the mask of
+  the newer frame says UI, and never reads a picture where its grown mask says so. The guesses
+  (unchanged pixels, top strip, minimap box, reticle, stable edges) are skipped then. They stay
+  as the fallback for frames without a mask, and without one the picture is that of fg13 to the
+  bit.
+  Memory: no more than before. The data (2.6 MB) sits in room that the 2560x1440 motion grid
+  leaves free in the 80 MB, so it needs that size and a 3840x2160 picture.
+  In simulation (wrong pixels per 1000, scenes with a map, text and a see-through menu):
+
+  | Scene | UI, before | UI, mask | beside UI, before | beside UI, mask |
+  |---|---|---|---|---|
+  | drive, map and text | 218 | 0 | 240 | 189 |
+  | turn, map and text | 32 | 0.1 | 90 | 44 |
+  | turn, menu | 105 | 0 | 202 | 20 |
+  | menu opens while turning | 143 | 0.1 | 217 | 0 |
+
+  Limits: what lies under see-through UI moves at 30 FPS, and so does UI that moves. An effect
+  that GTA draws over the whole screen as UI would hold the whole picture for as long as it is
+  there. Between two pieces of UI, where both sides land on UI, a pixel stays where it is.
+  Files: `core/data_ui.c` sets it up. `/data/vicetuner/fg_ui_trying` exists until it has run for
+  300 frames; found at a launch, that launch goes without the mask. `MEASURE` in `data_ui.c`
+  saves both masks six times (`fg_mask_1.bin` to `_6.bin`): switch it off before a pull request.
+  The log lines start with `fg_ui:`.
 - *UI from the Execute hook.* The Execute hook probably also sees the picture before the UI is drawn, but
   before tone mapping, so its colours would have to be matched to the final picture first.
 - *Better graphics settings.* `CSettingsManager` can be changed live in data-only mode. Stock on
@@ -682,8 +716,8 @@ data-only session starts, which then accepts the hooked upscaler slot and holds 
 - `2.4.3b-fg10` was fg9 plus the measuring of §6.8. `2.4.3b-fg11` has the fix and
   works. `2.4.4-fg12` narrowed the car-shadow rule but flickers along the edges.
   `2.4.4-fg13` mostly fixes that. `2.4.4-fg14` and `2.4.4-fg15` are fg13 plus the tests for the
-  UI layer (§6.10). Not for a release.
-- Next: run fg15 and look at which UI its pictures hold. Still to do: the rest of the flicker (§6.6, fg13),
+  UI layer, `2.4.4-fg16` has the UI mask (§6.10). Not for a release.
+- Next: run fg16 and check the mask. Still to do: the rest of the flicker (§6.6, fg13),
   then speed in heavy scenes.
 
 ### Merging upstream
