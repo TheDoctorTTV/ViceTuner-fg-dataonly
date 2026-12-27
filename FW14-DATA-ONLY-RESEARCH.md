@@ -594,7 +594,7 @@ The other tool is comparing frames of a 60 FPS recording: every second one is ge
 ## 7. Status
 
 As of 2026-12-25, `2.4.3b-fg9`, alpha quality. A 30→60 frame generator runs on a retail XOM copy
-with no code cave, first on `2.4.2-fw14.16`, since then on v2.4.3b. It installs before the normal
+with no code cave, first on `2.4.2-fw14.16`, then on v2.4.3b, since `2.4.4-fg12` on v2.4.4. It installs before the normal
 data-only session starts, which then accepts the hooked upscaler slot and holds the FPS cap at
 30. The last sessions ran 11 and 15 minutes with one skipped frame each.
 
@@ -603,6 +603,17 @@ data-only session starts, which then accepts the hooked upscaler slot and holds 
 - `2.4.3b-fg10` was fg9 plus the measuring of §6.8. `2.4.3b-fg11` has the fix and
   works. `2.4.3b-fg12` narrows the car-shadow rule, not run yet.
 - Next: see how fg12 looks, then the UI layer (§6.10).
+
+### Merging upstream
+
+v2.4.4 was merged into fg12. Three things to watch when it happens again:
+
+- Upstream sets the frame target from `cfg.fps`. Here it has to go through `xom_fps_target()`,
+  or a changed graphics setting lifts the 30 FPS that Frame Generation needs on a 60 Hz output.
+  Git merges such lines without a conflict.
+- `proc_write_rw()` goes through the same guard as `proc_write()` (§4), and with the guard on the
+  page-table entry is checked before `mdbg_copyin()` gets a try.
+- `PTWALK_NOT_WRITABLE` is 5 here, because `PTWALK_REFUSED` already was 4.
 
 ### Building and releasing
 
