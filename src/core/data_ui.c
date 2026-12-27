@@ -14,7 +14,7 @@
 
 #define UI_PROVEN     300u      /* frames: 10 s */
 #define CHUNK         0x4000u
-#define MEASURE       1         /* saves the masks now and then, to be looked at on a PC */
+#define MEASURE       0         /* 1 = saves the masks now and then, to be looked at on a PC */
 #define DUMP_FIRST_MS 20000u
 #define DUMP_EVERY_MS 20000u
 #define DUMPS         6u

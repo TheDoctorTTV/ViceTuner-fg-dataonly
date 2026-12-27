@@ -693,8 +693,9 @@ The other tool is comparing frames of a 60 FPS recording: every second one is ge
   that GTA draws over the whole screen as UI would hold the whole picture for as long as it is
   there. Between two pieces of UI, where both sides land on UI, a pixel stays where it is.
   Files: `core/data_ui.c` sets it up. `/data/vicetuner/fg_ui_trying` exists until it has run for
-  300 frames; found at a launch, that launch goes without the mask. `MEASURE` in `data_ui.c`
-  saves both masks six times (`fg_mask_1.bin` to `_6.bin`): switch it off before a pull request.
+  300 frames; found at a launch, that launch goes without the mask. With `MEASURE` set to 1 in
+  `data_ui.c` both masks are saved six times (`fg_mask_1.bin` to `_6.bin`); it is off since the
+  fg16 release.
   The log lines start with `fg_ui:`.
 - *UI from the Execute hook.* The Execute hook probably also sees the picture before the UI is drawn, but
   before tone mapping, so its colours would have to be matched to the final picture first.
