@@ -290,7 +290,26 @@ fg_blend_main:
     v_cmp_lt_u32_e64 s[48:49], s53, v3  /* py > bot_y */
     v_cmp_lt_f32_e64 s[50:51], 0.5, v17 /* curr(p).g > 0.5 (bright text/UI; never dark asphalt) */
     s_and_b64 s[48:49], s[48:49], s[50:51]
+.ifdef FG_DATA_ONLY
+    /* The strip at the top is s90 high and s91 wide from s92 on. With carried motion that is just
+     * the compass: clouds change as little as UI and got stuck in patches there. */
+    s_mov_b32 s90, s43
+    s_mov_b32 s91, -1
+    s_mov_b32 s92, 0
+    s_bitcmp1_b32 s41, 22
+    s_cbranch_scc0 .Ltop_set
+    s_lshr_b32 s90, s52, 4
+    s_mul_i32 s91, s39, 85
+    s_lshr_b32 s91, s91, 8              /* a third of the width */
+    s_mov_b32 s92, s91
+.Ltop_set:
+    v_sub_nc_u32 v34, v2, s92
+    v_cmp_gt_u32_e64 s[50:51], s90, v3
+    v_cmp_gt_u32_e64 s[46:47], s91, v34
+    s_and_b64 s[50:51], s[50:51], s[46:47]
+.else
     v_cmp_gt_u32_e64 s[50:51], s43, v3  /* py < top_y (top 12.5%) */
+.endif
     s_or_b64 s[48:49], s[48:49], s[50:51]
     v_cmp_gt_f32_e64 s[46:47], s70, v27 /* diff_p < 0.022 */
     s_and_b64 s[46:47], s[46:47], s[48:49]
@@ -750,6 +769,9 @@ fg_blend_main:
     v_mul_f32 v21, 1.5, v15
     v_cmp_gt_f32_e64 s[48:49], v22, v21
     s_or_b64 s[46:47], s[46:47], s[48:49]
+.ifdef FG_DATA_ONLY
+    v_mov_b32 v35, v30                  /* the difference as it is, see .Lnear_found */
+.endif
     v_cndmask_b32_e64 v30, v30, v24, s[46:47]
     v_sub_f32 v20, v12, v8
     v_sub_f32 v21, v13, v9
@@ -879,19 +901,36 @@ fg_blend_main:
      * still on screen, like the player's car. Anywhere else a lane line or a letter that passes
      * over p halfway looks the same: plain ground at p in both real frames. Look up, up left and
      * up right, 1/64, 1/32 and 1/16 of the width away, for a surface that moves less than a
-     * quarter as far as p and is not much farther away (the road ahead also moves less).
-     * The top strip keeps the old rule for see-through UI. */
+     * quarter as far as p and is not much farther away (the road ahead also moves less). */
+    s_mov_b64 s[96:97], 0               /* p - d is off the screen: only the older frame is left */
+    s_mov_b64 s[88:89], 0               /* near p */
+    s_mov_b64 s[98:99], 0               /* near p + d, where the older frame is read */
     s_cmp_eq_u32 s78, 0
     s_cbranch_scc1 .Lnear_done
-    v_cmp_gt_f32_e64 s[46:47], 0x3e99999a, v30 /* 0.3: the car bobs, so its shadow changes */
-    s_mov_b64 s[88:89], 0
-    s_and_b64 s[46:47], s[46:47], vcc
-    s_cbranch_scc0 .Lnear_found
+    v_cvt_f32_u32 v26, s39
+    v_cvt_f32_u32 v27, s52
+    v_sub_f32 v10, v4, v8
+    v_sub_f32 v11, v5, v9
+    v_cmp_gt_f32_e64 s[46:47], 0, v10
+    v_cmp_gt_f32_e64 s[48:49], 0, v11
+    s_or_b64 s[96:97], s[46:47], s[48:49]
+    v_cmp_lt_f32_e64 s[46:47], v26, v10
+    v_cmp_lt_f32_e64 s[48:49], v27, v11
+    s_or_b64 s[96:97], s[96:97], s[46:47]
+    s_or_b64 s[96:97], s[96:97], s[48:49]
     v_add_f32_e64 v28, |v8|, |v9|
     v_mul_f32 v28, 0.25, v28
     v_mul_f32 v29, 0x3f19999a, v15      /* 0.6 */
-    v_mul_f32 v10, v4, v24
-    v_mul_f32 v11, v5, v25
+    v_mov_b32 v10, v4
+    v_mov_b32 v11, v5
+    v_cmp_gt_f32_e64 s[46:47], 0x3e99999a, v30 /* 0.3: the car bobs, so its shadow changes */
+    s_and_b64 s[46:47], s[46:47], vcc
+    s_mov_b32 s93, 0
+.Lnear_place:
+    s_or_b64 s[48:49], s[46:47], s[46:47]
+    s_cbranch_scc0 .Lnear_place_done
+    v_mul_f32 v10, v10, v24
+    v_mul_f32 v11, v11, v25
     v_cvt_u32_f32 v10, v10
     v_cvt_u32_f32 v11, v11
     s_lshr_b32 s74, s36, 6
@@ -915,7 +954,7 @@ fg_blend_main:
     s_waitcnt vmcnt(0)
     v_cmp_lt_f32_e64 s[50:51], v29, v22
     s_and_b64 s[48:49], s[48:49], s[50:51]
-    s_or_b64 s[88:89], s[88:89], s[48:49]
+    s_or_b64 s[98:99], s[98:99], s[48:49]
 .Lnear_next:
     v_add_nc_u32 v12, s74, v12
     s_sub_u32 s79, s79, 1
@@ -925,12 +964,29 @@ fg_blend_main:
     s_sub_u32 s75, s75, 1
     s_cmp_lg_u32 s75, 0
     s_cbranch_scc1 .Lnear_row
+.Lnear_place_done:
+    s_cmp_eq_u32 s93, 1
+    s_cbranch_scc1 .Lnear_found
+    s_mov_b32 s93, 1
+    s_mov_b64 s[88:89], s[98:99]
+    s_mov_b64 s[98:99], 0
+    v_add_f32 v10, v4, v8
+    v_add_f32 v11, v5, v9
+    v_mul_f32 v29, 0.5, v29             /* p + d is farther up the road */
+    s_and_b64 s[46:47], s[96:97], vcc
+    s_branch .Lnear_place
 .Lnear_found:
-    s_lshr_b32 s43, s52, 3
-    v_cmp_gt_u32_e64 s[48:49], s43, v3
+    /* The compass keeps the old rule. */
+    v_sub_nc_u32 v34, v2, s92
+    v_cmp_gt_u32_e64 s[48:49], s90, v3
+    v_cmp_gt_u32_e64 s[50:51], s91, v34
+    s_and_b64 s[48:49], s[48:49], s[50:51]
     s_or_b64 s[48:49], s[48:49], s[88:89]
     s_and_b64 s[58:59], s[58:59], s[48:49]
+    v_cmp_gt_f32_e64 s[46:47], 0x3e99999a, v30
     s_and_b64 s[76:77], s[46:47], s[88:89]
+    v_cmp_gt_f32_e64 s[46:47], 0x3e99999a, v35
+    s_and_b64 s[94:95], s[46:47], s[88:89] /* the same without the one-surface check */
 .Lnear_done:
 .endif
 
@@ -989,6 +1045,136 @@ fg_blend_main:
     v_sub_f32 v5, v11, v29              /* fyp in [0, 1) */
     v_cvt_u32_f32 v10, v28              /* xp */
     v_cvt_u32_f32 v11, v29              /* yp */
+
+.ifdef FG_DATA_ONLY
+    /* GTA darkens the edges of the picture, sometimes (at speed) by a third. Both sides together
+     * average out to what belongs at p. One side alone brings the brightness of where it was
+     * read, and as only generated frames do that, the edge would flicker. So measure it: the
+     * spot e at the edge shows the same surface as e + 2d in the older frame, and half of that
+     * change is what lies between p and the side that is left. v32, v33: factors for the newer
+     * and the older side. */
+    v_mov_b32 v32, 1.0
+    v_mov_b32 v33, 1.0
+    s_cmp_eq_u32 s78, 0
+    s_cbranch_scc1 .Lgain_done
+    s_xor_b64 s[46:47], s[2:3], s[60:61] /* exactly one side is off the screen */
+    s_and_b64 s[46:47], s[46:47], vcc
+    s_cbranch_scc0 .Lgain_done
+    v_cvt_f32_u32 v20, v12              /* newer frame: e, or e - 2d if the older side is off */
+    v_cvt_f32_u32 v21, v13
+    v_cvt_f32_u32 v22, v10              /* older frame: e + 2d, or e */
+    v_cvt_f32_u32 v23, v11
+    s_sub_u32 s40, s39, 8               /* leave room for the few pixels around it */
+    s_sub_u32 s43, s52, 8
+    v_cvt_f32_u32 v34, s40
+    v_cvt_f32_u32 v35, s43
+    v_min_f32 v20, v20, v34
+    v_min_f32 v21, v21, v35
+    v_min_f32 v22, v22, v34
+    v_min_f32 v23, v23, v35
+    /* Its own motion where it can be had: the road moves faster at the edge than at p. */
+    v_mul_f32 v34, v20, v24
+    v_mul_f32 v35, v21, v25
+    v_cvt_u32_f32 v34, v34
+    v_cvt_u32_f32 v35, v35
+    image_load v[36:37], v[34:35], s[28:35] dmask:0x3 dim:SQ_RSRC_IMG_2D
+    s_waitcnt vmcnt(0)
+    v_mul_f32 v36, v36, v6
+    v_mul_f32 v37, v37, v7
+    v_add_f32_e64 v34, |v36|, |v37|
+    v_cmp_gt_f32_e64 s[48:49], 0x44960000, v34 /* not a sentinel */
+    v_cndmask_b32_e64 v36, v8, v36, s[48:49]
+    v_cndmask_b32_e64 v37, v9, v37, s[48:49]
+    v_fma_f32 v34, 2.0, v36, v20
+    v_fma_f32 v35, 2.0, v37, v21
+    v_fma_f32 v36, -2.0, v8, v22
+    v_fma_f32 v37, -2.0, v9, v23
+    v_cndmask_b32_e64 v22, v22, v34, s[2:3]
+    v_cndmask_b32_e64 v23, v23, v35, s[2:3]
+    v_cndmask_b32_e64 v20, v36, v20, s[2:3]
+    v_cndmask_b32_e64 v21, v37, v21, s[2:3]
+    /* Eight places along the edge, up to a quarter of the width to both sides, as the darkening
+     * hardly changes that way. A place where the two disagree by more than the darkening can
+     * do is another surface, like the car's own shadow, and does not count. */
+    v_cndmask_b32_e64 v34, v11, v13, s[2:3]
+    v_cmp_ne_u32_e64 s[48:49], 0, v34   /* the left or right edge: spread up and down */
+    v_cmp_ne_u32_e64 s[50:51], s52, v34
+    s_and_b64 s[100:101], s[48:49], s[50:51]
+    v_mov_b32 v38, 0                    /* sums of the ratios and of their weights */
+    v_mov_b32 v39, 0
+    s_lshr_b32 s74, s39, 4
+    s_mul_i32 s79, s74, 0xfffffffc
+    s_add_u32 s79, s79, 9
+    s_mov_b32 s75, 0
+.Lgain_tap:
+    v_cvt_f32_i32 v34, s79
+    v_cndmask_b32_e64 v35, v34, 0, s[100:101]
+    v_cndmask_b32_e64 v34, 0, v34, s[100:101]
+    v_add_f32 v26, v20, v35
+    v_add_f32 v27, v21, v34
+    v_add_f32 v28, v22, v35
+    v_add_f32 v29, v23, v34
+    v_cvt_i32_f32 v26, v26
+    v_cvt_i32_f32 v27, v27
+    v_cvt_i32_f32 v28, v28
+    v_cvt_i32_f32 v29, v29
+    v_mov_b32 v37, 0
+    v_mov_b32 v31, 0
+    s_mov_b32 s93, 4                    /* four pixels, a few apart: one alone is too noisy */
+.Lgain_pixel:
+    image_load v[34:36], v[26:27], s[4:11] dmask:0x7 dim:SQ_RSRC_IMG_2D glc dlc
+    s_waitcnt vmcnt(0)
+    v_add_f32 v37, v37, v34
+    v_add_f32 v37, v37, v35
+    v_add_f32 v37, v37, v36
+    image_load v[34:36], v[28:29], s[12:19] dmask:0x7 dim:SQ_RSRC_IMG_2D glc dlc
+    s_waitcnt vmcnt(0)
+    v_add_f32 v31, v31, v34
+    v_add_f32 v31, v31, v35
+    v_add_f32 v31, v31, v36
+    s_and_b32 s40, s93, 1               /* round a square: x, y, x */
+    s_mul_i32 s40, s40, 6
+    s_sub_u32 s43, 6, s40
+    v_xor_b32 v26, s43, v26
+    v_xor_b32 v28, s43, v28
+    v_xor_b32 v27, s40, v27
+    v_xor_b32 v29, s40, v29
+    s_sub_u32 s93, s93, 1
+    s_cmp_lg_u32 s93, 0
+    s_cbranch_scc1 .Lgain_pixel
+    v_cndmask_b32_e64 v35, v37, v31, s[60:61] /* the one at the edge : the one farther in */
+    v_cndmask_b32_e64 v36, v31, v37, s[60:61]
+    v_rcp_f32 v34, v36
+    v_mul_f32 v34, v34, v35
+    v_cmp_gt_f32_e64 s[48:49], 0x3f8ccccd, v34 /* 1.1 */
+    v_cmp_lt_f32_e64 s[50:51], 0x3ee66666, v34 /* 0.45 */
+    s_and_b64 s[48:49], s[48:49], s[50:51]
+    v_cmp_lt_f32_e64 s[50:51], 0x3da3d70a, v35 /* black borders and off the screen */
+    s_and_b64 s[48:49], s[48:49], s[50:51]
+    v_rcp_f32 v35, v34                  /* weight ratio^-4: a place that hit something else */
+    v_mul_f32 v35, v35, v35             /* mostly comes out too close to 1 */
+    v_mul_f32 v35, v35, v35
+    v_cndmask_b32_e64 v35, 0, v35, s[48:49]
+    v_cndmask_b32_e64 v34, 0, v34, s[48:49]
+    v_fma_f32 v38, v34, v35, v38
+    v_add_f32 v39, v39, v35
+    s_add_u32 s79, s79, s74
+    s_add_u32 s75, s75, 1
+    s_cmp_lg_u32 s75, 8
+    s_cbranch_scc1 .Lgain_tap
+    v_cmp_lt_f32_e64 s[48:49], 0.25, v39 /* none counted: leave it */
+    v_max_f32 v39, 0.25, v39
+    v_rcp_f32 v34, v39
+    v_mul_f32 v34, v34, v38
+    v_min_f32 v34, 1.0, v34
+    v_cndmask_b32_e64 v34, 1.0, v34, s[48:49]
+    v_sqrt_f32 v34, v34
+    s_and_b64 s[48:49], s[46:47], s[2:3]
+    s_and_b64 s[50:51], s[46:47], s[60:61]
+    v_cndmask_b32_e64 v33, v33, v34, s[48:49]
+    v_cndmask_b32_e64 v32, v32, v34, s[50:51]
+.Lgain_done:
+.endif
 
     /* Guard C: a side that lands inside the minimap or center reticle counts as out of
      * bounds, so the other side can still fill the pixel. */
@@ -1147,7 +1333,14 @@ fg_blend_main:
     v_cmp_lt_u32_e64 s[48:49], s53, v13 /* yc > bot_y (bottom 12.5%) */
     v_cmp_lt_f32_e64 s[46:47], 0.5, v25 /* curr(q_curr).g > 0.5 (bright text/UI) */
     s_and_b64 s[48:49], s[48:49], s[46:47]
+.ifdef FG_DATA_ONLY
+    v_sub_nc_u32 v34, v12, s92
+    v_cmp_gt_u32_e64 s[46:47], s90, v13
+    v_cmp_gt_u32_e64 s[88:89], s91, v34
+    s_and_b64 s[46:47], s[46:47], s[88:89]
+.else
     v_cmp_gt_u32_e64 s[46:47], s43, v13 /* yc < top_y */
+.endif
     s_or_b64 s[48:49], s[48:49], s[46:47]
     v_cndmask_b32_e64 v21, v21, s70, s[48:49]
     v_cmp_le_f32_e64 s[46:47], v21, v20
@@ -1219,7 +1412,14 @@ fg_blend_main:
     v_cmp_lt_u32_e64 s[48:49], s53, v11 /* yp > bot_y (bottom 12.5%) */
     v_cmp_lt_f32_e64 s[46:47], 0.5, v28 /* curr(q_prev).g > 0.5 (bright text/UI) */
     s_and_b64 s[48:49], s[48:49], s[46:47]
+.ifdef FG_DATA_ONLY
+    v_sub_nc_u32 v34, v10, s92
+    v_cmp_gt_u32_e64 s[46:47], s90, v11
+    v_cmp_gt_u32_e64 s[88:89], s91, v34
+    s_and_b64 s[46:47], s[46:47], s[88:89]
+.else
     v_cmp_gt_u32_e64 s[46:47], s43, v11 /* yp < top_y */
+.endif
     s_or_b64 s[48:49], s[48:49], s[46:47]
     v_cndmask_b32_e64 v7, v7, s70, s[48:49]
     v_cmp_le_f32_e64 s[46:47], v7, v6
@@ -1273,6 +1473,30 @@ fg_blend_main:
     v_fma_f32 v22, v5, v29, v22         /* prev_bi.b */
 
 .Lbidi_p2a_done:
+.ifdef FG_DATA_ONLY
+    s_cmp_eq_u32 s78, 0
+    s_cbranch_scc1 .Lone_side_done
+    v_mul_f32 v24, v24, v32
+    v_mul_f32 v25, v25, v32
+    v_mul_f32 v26, v26, v32
+    v_mul_f32 v20, v20, v33
+    v_mul_f32 v21, v21, v33
+    v_mul_f32 v22, v22, v33
+    /* A shadow that stands still under the car must not come along from p + d: where the older
+     * frame alone would make p less than half as bright just below a standing object, keep p
+     * (a lane line at p is not that much brighter than the road). */
+    v_add_f32 v28, v16, v17
+    v_add_f32 v28, v28, v18
+    v_add_f32 v29, v20, v21
+    v_add_f32 v29, v29, v22
+    v_mul_f32 v28, 0.5, v28
+    v_cmp_lt_f32_e64 s[46:47], v29, v28
+    s_or_b64 s[48:49], s[98:99], s[88:89]
+    s_and_b64 s[46:47], s[46:47], s[48:49]
+    s_and_b64 s[46:47], s[46:47], s[96:97]
+    s_andn2_b64 s[50:51], s[50:51], s[46:47]
+.Lone_side_done:
+.endif
     /* Bidirectional color consistency (|prev_bi - curr_bi| <= 0.22):
      * Guard A/B/C + Depth Disocclusion already rejected HUD & silhouette disocclusions
      * (vcc == 0 -> crisp unwarped curr(p)). For geometrically valid pixels (vcc == 1):
@@ -1283,6 +1507,31 @@ fg_blend_main:
     v_sub_f32 v30, v22, v26
     v_add_f32_e64 v28, |v28|, |v29|
     v_add_f32_e64 v28, v28, |v30|
+.ifdef FG_DATA_ONLY
+    /* Near the darkened edges the same surface differs in brightness only. Seen as a mismatch,
+     * that picks the newer side alone and its brightness with it, which flickers as well. So
+     * compare again with the brightness evened out, unless it differs by more than a quarter. */
+    s_cmp_eq_u32 s78, 0
+    s_cbranch_scc1 .Leven_done
+    v_add_f32 v34, v20, v21
+    v_add_f32 v34, v34, v22
+    v_add_f32 v35, v24, v25
+    v_add_f32 v35, v35, v26
+    v_max_f32 v35, 0x3c23d70a, v35
+    v_rcp_f32 v36, v35
+    v_mul_f32 v36, v36, v34
+    v_fma_f32 v34, -v36, v24, v20
+    v_fma_f32 v35, -v36, v25, v21
+    v_fma_f32 v37, -v36, v26, v22
+    v_add_f32_e64 v34, |v34|, |v35|
+    v_add_f32_e64 v34, v34, |v37|
+    v_min_f32 v34, v34, v28
+    v_cmp_lt_f32_e64 s[46:47], 0x3f400000, v36
+    v_cmp_gt_f32_e64 s[48:49], 0x3faaaaab, v36
+    s_and_b64 s[46:47], s[46:47], s[48:49]
+    v_cndmask_b32_e64 v28, v28, v34, s[46:47]
+.Leven_done:
+.endif
     /* Depth- and motion-adaptive midpoint threshold (v2.4.0):
      *   - background (depth < 0.022, z > ~6.8 m): 0.13 Smooth 2x / 0.11 Smooth 3x
      *   - foreground (depth >= 0.022, player character & car): 0.09 when calm, tightens to 0.045 at disp >= 12 px
@@ -1353,6 +1602,27 @@ fg_blend_main:
     v_cmp_lt_f32_e64 s[60:61], 0.5, v29
     s_and_b64 s[60:61], s[60:61], s[76:77]
     s_or_b64 s[48:49], s[48:49], s[60:61]
+.ifdef FG_DATA_ONLY
+    /* Right under the bumper there is an edge, so no one flat surface. Hold there too, where
+     * the warp would more than double the brightness. */
+    s_cmp_eq_u32 s78, 0
+    s_cbranch_scc1 .Lunder_done
+    v_add_f32 v34, v16, v17
+    v_add_f32 v34, v34, v18
+    v_add_f32 v34, v34, v34
+    v_add_f32 v35, v24, v25
+    v_add_f32 v35, v35, v26
+    v_add_f32 v36, v20, v21
+    v_add_f32 v36, v36, v22
+    v_cmp_lt_f32_e64 s[60:61], v34, v35
+    s_and_b64 s[60:61], s[60:61], vcc
+    v_cmp_lt_f32_e64 s[88:89], v34, v36
+    s_and_b64 s[88:89], s[88:89], s[50:51]
+    s_or_b64 s[60:61], s[60:61], s[88:89]
+    s_and_b64 s[60:61], s[60:61], s[94:95]
+    s_or_b64 s[48:49], s[48:49], s[60:61]
+.Lunder_done:
+.endif
     /* Uncovered areas: an unmoved curr(p) lands in the wrong place while the camera turns.
      *   prev_only: only the older frame shows this spot -> its moved pixel
      *   curr_soft: neither passed -> the newer frame's moved pixel

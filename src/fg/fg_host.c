@@ -817,6 +817,7 @@ int fg_build_syms(uint32_t pid, uint64_t base, uint32_t output_res, struct fg_rt
     memset(syms->shader_code, 0, sizeof(syms->shader_code));
     memcpy(syms->shader_code, FG_DATA_SHADER_BLOB, sizeof(FG_DATA_SHADER_BLOB));
     syms->shader_size = (uint32_t)sizeof(FG_DATA_SHADER_BLOB);
+    syms->pm4_init[6] = (syms->pm4_init[6] & ~0x3fu) | 9u; /* RSRC1: 40 VGPRs, not 32 */
     return 1;
 }
 

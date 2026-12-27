@@ -447,7 +447,7 @@ recording shows near objects exactly halfway: a pole at x = 863 and 897 in the r
 sign letters broke into patches, the shadow under the bumper tore, and the road right at the
 bottom of the screen showed a seam at speed.
 
-**`2.4.3b-fg12`: a narrower car-shadow rule (not run yet)**
+**`2.4.4-fg12`: a narrower car-shadow rule (ran on the console: lines and signs whole, but it flickered)**
 
 - *Cause of the patches.* The shadow rule holds a pixel that looks the same in both real frames
   while the moved picture brings something else. That is a car shadow, but also plain road that a
@@ -465,9 +465,50 @@ bottom of the screen showed a seam at speed.
   effects, which made room, and holds the extra passes. Normal mode's shader is what it was
   without those passes. Classic Method is unchanged.
 
+**What a recording of fg12 showed.** Lane lines, zebra crossings and sign text stay whole, 29 FPS
+rendered, 1 skipped in 4552. But the strip along the bottom jumped in brightness on every second
+frame, by 15 to 19% on average at speed (centre: 0.2%). That breaks §6.7. Also a second car shadow
+near the bottom, dark patches in clouds at the very top, and a light strip under the bumper.
+
 Simulated with new scenes (lane lines, zebra, sign text, a bobbing car; wrong pixels per 1000,
 fg11 to fg12): average 94 to 23, shadow while driving 194 to 9. The 26 older scenes: MOTION 2x
 13.5 to 12.3, Smooth 2x 7.2 to 6.7. UI text over moving objects got slightly worse (2 to 9).
+
+**`2.4.4-fg13`: no flicker along the edges (ran on the console: better, not done)**
+
+- *Cause.* GTA darkens the edges of the picture, but only sometimes. Measured by following the
+  same surface across the recording: at speed the sides and the bottom have about 0.62 of the
+  brightness of the centre, the corners about 0.35. In town and on foot: nothing. Where one side
+  lies off the screen, the other one alone brings the brightness of where it was read.
+- *One side alone.* The shader measures the darkening on the spot: a point at the edge shows the
+  same surface as a point farther in in the other frame. Eight places along the edge, four pixels
+  each. The square root of that ratio is what lies between p and the side that is left.
+  A fixed formula would not do, as the darkening comes and goes.
+- *Both sides.* Near the edges the same surface differs in brightness, which counted as a mismatch
+  and picked the newer side alone. The mismatch is now taken after evening out the brightness,
+  up to a quarter.
+- *Second shadow.* The older side alone may not make p less than half as bright where it, or p,
+  is just below something that stands still.
+- *Clouds.* The see-through UI rule at the top only covers the compass now: 6% high, the middle
+  third.
+- *Under the bumper* there is an edge, so the one-surface check let go. It now also holds there if
+  the picture would more than double in brightness.
+- The data-only shader uses 40 VGPRs (`pm4_init[6]`, set in `fg_build_syms`). Normal mode's
+  shader and Classic Method are unchanged.
+
+**What a recording of fg13 showed.** 29.4 FPS rendered, 0 skipped in 3523. The bottom strip jumps
+by 2 to 6% on average on the highway (fg12: 15 to 19%), in town by less than 1%. The strip above
+it (78 to 91% of the height) still jumps by 6 to 11%. Both sides are valid there, but at speed
+their brightness differs by more than the quarter allowed, so MOTION still takes the newer, darker
+one alone. fg11 and Classic Method do the same in the simulation. Planned: bring both sides to
+their common brightness before anything else. Clouds are clean and the second shadow is only a
+faint echo. Broken since fg12: labels above the minimap. Left: the strip under the bumper and a
+bright block beside the minimap.
+
+Simulated with darkened edges, brightness of the bottom strip against the true picture, fg12 to
+fg13: +18.6% to 0.0% on plain road at 108 km/h, +18.3% to -0.6% with lane lines. Without darkening
+fg13 comes out 1 to 5% too dark there. Older scenes stay about the same (MOTION 2x 12.3 to 12.9
+wrong per 1000). Diagonal pans got worse (7.6 to 16.6).
 
 **Still open:**
 
@@ -487,6 +528,10 @@ rapid full-screen flashing is a photosensitivity hazard. The visual filters were
 dropped because they flickered fast between stock and the chosen look. **Anything
 that changes the whole picture every frame must be checked for a strobing pattern
 before it is presented** — generated frames included.
+
+How to check a recording: average the brightness of a strip (bottom, left, right, centre) per
+frame, and compare each frame with the mean of its two neighbours. Anything well above the centre
+flickers at 30 Hz. The simulation needs scenes with darkened edges for the same check.
 
 ### 6.8 Motion and depth are one frame ahead of the picture (found in fg9, measured in fg10, fixed in fg11)
 
@@ -556,8 +601,7 @@ Simulated with textures one frame ahead, as on the console (wrong pixels per 100
 scenes full of near and fast objects): MOTION 2x 184.5 with fg9, 13.5 with fg11. Smooth 2x 180.6
 and 7.2. fg11 gives exactly what fg9 gave with textures of the right frame.
 
-The measuring code is still there but switched off (`MEASURE` in `data_fg.c`). Delete it and
-`data_probe.*` before a pull request. Then see which rules of §6.6 are still needed.
+`MEASURE` in `data_fg.c` switches `data_probe.*` on and off. Delete both before a pull request. Then see which rules of §6.6 are still needed.
 
 ### 6.9 How the shader is tested without the console
 
@@ -577,13 +621,27 @@ The other tool is comparing frames of a 60 FPS recording: every second one is ge
   that. The same turn through both would make a good comparison.
 - *Sharpening (RCAS) stays off.* At 60 Hz only generated frames would get it, so the picture
   would alternate at 30 Hz (§6.7).
-- *UI layer through the HUD.* GTA draws its UI with Scaleform. The mod menu "map" by tzc also
-  works on a retail copy by swapping data pointers, and draws its menu through that UI: it swaps
-  the vtable slot at `0xa226ec0` (01.003.001), called for the HUD movie. That slot looks like the
-  movie's update, not its drawing. Following data pointers from there to Scaleform's renderer
-  could show where the UI starts in the command buffer. A copy of the picture from just before
-  it would tell exactly what is UI. Untested; the copy needs memory too.
-- *UI layer.* The Execute hook probably also sees the picture before the UI is drawn, but
+- *UI layer.* The plan is to know what is UI instead of guessing it: save the brightness of the
+  picture (8 MB) from just before GTA draws its UI, and compare it with the finished one. What
+  differs is UI. For that our own commands have to go into the game's command buffer at the right
+  place, so the game must call something hookable between the finished scene and the first UI
+  draw. The lead came from the mod menu "map" by tzc, which also works on a retail copy by
+  swapping data pointers. It draws its menu through GTA's own UI (Scaleform) and swaps the vtable
+  slot `0xa226ec0` (01.003.001), called for the HUD movie. That one looks like the movie's
+  update, not its drawing.
+  **`2.4.4-fg14` records what is needed to find the place (not run yet).** The picture is that of
+  fg13. `data_probe.c` was rewritten for it; what it did in fg10 is in the git history. Three
+  times, 20, 50 and 80 seconds after the first generated frame, it points GTA's import slots for
+  up to 62 command functions of `libSceAgc` at stubs for a third of a second. They note function,
+  thread, return address and position in the command buffer (32768 calls, in the free room behind
+  the saved motion). Then it stops the game during our passes and saves those calls and the
+  command memory they went to: `/data/vicetuner/fg_cmds_1.bin` to `_3.bin`, up to 23 MB each. The
+  import slots are put back after every recording. The log lines start with `fg_probe:`.
+  What to look for on the PC: the last writes to the display buffer (its address is in the file),
+  the first UI draws behind them, and a recorded call in between that comes once per frame from
+  the same return address. If the game does not call the library there, the commands would have to
+  be changed in `fg_hook_submit_dcb` instead.
+- *UI from the Execute hook.* The Execute hook probably also sees the picture before the UI is drawn, but
   before tone mapping, so its colours would have to be matched to the final picture first.
 - *Better graphics settings.* `CSettingsManager` can be changed live in data-only mode. Stock on
   this base PS5: shadows 2, soft shadows 2, reflections 0, volumetrics 1/1, RT BVH 2, GI 1. Higher
@@ -601,8 +659,11 @@ data-only session starts, which then accepts the hooked upscaler slot and holds 
 - Tested on one console only (see the top). Base PS5 only.
 - The very first launch has to be repeated once (§6.1).
 - `2.4.3b-fg10` was fg9 plus the measuring of §6.8. `2.4.3b-fg11` has the fix and
-  works. `2.4.3b-fg12` narrows the car-shadow rule, not run yet.
-- Next: see how fg12 looks, then the UI layer (§6.10).
+  works. `2.4.4-fg12` narrowed the car-shadow rule but flickers along the edges.
+  `2.4.4-fg13` mostly fixes that. `2.4.4-fg14` is fg13 plus the recording of §6.10. Not for a
+  release.
+- Next: read that recording for the UI layer. Still to do: the rest of the flicker (§6.6, fg13),
+  then speed in heavy scenes.
 
 ### Merging upstream
 

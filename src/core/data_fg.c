@@ -23,7 +23,7 @@
 #define STUBS_MAX     6u
 #define SYMS_OFF      0x100u
 #define PROBE_OFF     0x3200u   /* data_probe.c's stubs, behind them */
-#define MEASURE       0         /* 1 = data_probe.c measures again, as in fg10 */
+#define MEASURE       1         /* data_probe.c records how GTA builds its frames */
 #define SLOTS         DATA_FG_IMPORTS
 #define INSTALL_MS    15000u
 #define SYMS_TRIES    20u
@@ -44,9 +44,7 @@ _Static_assert(FG_ENTRY_TAA2U_EXEC == DATA_FG_EXEC_OFF, "data_fg_exec_va() retur
 _Static_assert(SYMS_OFF >= FG_RT_SYMS_RVA - FORCE120_SYM_RVA, "120 Hz table");
 _Static_assert(SYMS_OFF + sizeof(struct fg_rt_syms) <= PAGE, "table page");
 _Static_assert(STUBS_OFF + STUBS_MAX * STUB_LEN <= PROBE_OFF, "stubs overlap");
-_Static_assert(PROBE_OFF + DATA_PROBE_STUBS * DATA_PROBE_STUB_LEN <= PAGE, "code page");
-
-struct hook { uint64_t slot, from, to; };
+_Static_assert(PROBE_OFF + DATA_PROBE_CODE_LEN <= PAGE, "code page");
 
 static struct {
     enum data_fg_state st;
@@ -202,7 +200,7 @@ static int write_slot(uint32_t pid, uint64_t va, uint64_t v) {
 }
 
 /* All slots or none, in one stop of the game. Returns 1 when all hold their new value. */
-static int swap_slots(uint32_t pid, const struct hook *h, unsigned n) {
+static int swap_slots(uint32_t pid, const struct data_fg_slot *h, unsigned n) {
     unsigned i, done;
     uint64_t cur = 0;
     if (proc_pause(pid, 1))
@@ -240,10 +238,7 @@ int data_fg_read_imports(uint32_t pid, uint64_t base) { return read_got(pid, bas
 uint64_t data_fg_import_at(unsigned i) { return i < SLOTS ? g_got[i] : 0u; }
 uint64_t data_fg_import_slot(uint64_t base, uint64_t fn) { return find_import(base, fn); }
 
-int data_fg_swap_import(uint32_t pid, uint64_t slot, uint64_t from, uint64_t to) {
-    struct hook h = { slot, from, to };
-    return swap_slots(pid, &h, 1u);
-}
+int data_fg_swap_imports(uint32_t pid, const struct data_fg_slot *h, unsigned n) { return swap_slots(pid, h, n); }
 
 static int page_is_zero(uint32_t pid, uint64_t va) {
     unsigned i;
@@ -289,7 +284,7 @@ static int make_stub(uint8_t *out, uint32_t at, const uint32_t *rets, unsigned n
 }
 
 /* Fills g_code with the runtime and the stubs. */
-static int make_code(uint64_t base, struct hook hot[STUBS_MAX], unsigned *hot_n) {
+static int make_code(uint64_t base, struct data_fg_slot hot[STUBS_MAX], unsigned *hot_n) {
     uint64_t code = code_page(base), table = table_page(base), counter = count_page(base);
     uint32_t rets[BLOB_MAX / SUBPAGE], off;
     unsigned n = 0, i;
@@ -312,7 +307,7 @@ static int make_code(uint64_t base, struct hook hot[STUBS_MAX], unsigned *hot_n)
     *hot_n = 0;
     for (i = 0; i < g.hot_n; i++) {
         uint32_t at = STUBS_OFF + *hot_n * STUB_LEN;
-        struct hook h = { find_import(base, g.hot[i]), g.hot[i], code + at };
+        struct data_fg_slot h = { find_import(base, g.hot[i]), g.hot[i], code + at };
         if (!h.slot || !make_stub(g_code + at, at, rets, n, counter, h.from))
             continue;
         hot[(*hot_n)++] = h;
@@ -349,9 +344,9 @@ static int restore_prot(uint32_t pid, uint64_t va, int prot) {
 
 /* Gets the code page mapped executable: the game has to run every part of it once while the
  * mapping allows it. Afterwards the mapping is plain rw- again, as the write guard needs. */
-static int warm_up(uint32_t pid, uint64_t base, struct hook *hot, unsigned n) {
+static int warm_up(uint32_t pid, uint64_t base, struct data_fg_slot *hot, unsigned n) {
     uint64_t code = code_page(base), counter = count_page(base);
-    struct hook undo[STUBS_MAX];
+    struct data_fg_slot undo[STUBS_MAX];
     uint32_t runs = 0;
     unsigned i;
     int restored, back = 0, prot = proc_map_prot(pid, code, PAGE);
@@ -359,7 +354,7 @@ static int warm_up(uint32_t pid, uint64_t base, struct hook *hot, unsigned n) {
     if (prot < 0 || (prot & 7) != 3)
         return 0;
     for (i = 0; i < n; i++)
-        undo[i] = (struct hook){ hot[i].slot, hot[i].to, hot[i].from };
+        undo[i] = (struct data_fg_slot){ hot[i].slot, hot[i].to, hot[i].from };
     if (proc_set_map_prot(pid, code, PAGE, prot | PROT_X))
         return 0;
     if (swap_slots(pid, hot, n)) {
@@ -452,7 +447,7 @@ static int wait_for_wipe(uint32_t pid, uint64_t base) {
 static void install_steps(uint32_t pid, uint64_t base) {
     const struct vt_build_profile *p = vt_profile_get();
     uint64_t code = code_page(base), table = table_page(base), count = count_page(base), sf;
-    struct hook hot[STUBS_MAX], h[7];
+    struct data_fg_slot hot[STUBS_MAX], h[7];
     unsigned hot_n = 0, n = 0;
 
     if (!step("find system functions", 0))
@@ -497,15 +492,15 @@ static void install_steps(uint32_t pid, uint64_t base) {
         setup_failed("the code could not be written");
         return;
     }
-    h[n++] = (struct hook){ base + p->vo_reg_bufs2_got_rva, g_syms.fn_reg_bufs2, code + FG_ENTRY_REG_BUFS2 };
-    h[n++] = (struct hook){ base + p->vo_submit_flip_got_rva, g_syms.fn_submit_flip, code + FG_ENTRY_SUBMIT_FLIP };
-    h[n++] = (struct hook){ base + p->vo_get_flip_status_got_rva, g_syms.fn_get_flip_st, code + FG_ENTRY_GET_FLIP_STATUS };
-    h[n++] = (struct hook){ base + p->vo_set_flip_rate_got_rva, g_syms.fn_set_flip_rate, code + FG_ENTRY_SET_FLIP_RATE };
-    h[n++] = (struct hook){ base + p->agc_submit_dcb_got_rva, g_syms.fn_submit_dcb, code + FG_ENTRY_SUBMIT_DCB };
-    h[n++] = (struct hook){ base + p->taa2u_exec_vtable_rva, base + p->taa2u_exec_rva, code + FG_ENTRY_TAA2U_EXEC };
+    h[n++] = (struct data_fg_slot){ base + p->vo_reg_bufs2_got_rva, g_syms.fn_reg_bufs2, code + FG_ENTRY_REG_BUFS2 };
+    h[n++] = (struct data_fg_slot){ base + p->vo_submit_flip_got_rva, g_syms.fn_submit_flip, code + FG_ENTRY_SUBMIT_FLIP };
+    h[n++] = (struct data_fg_slot){ base + p->vo_get_flip_status_got_rva, g_syms.fn_get_flip_st, code + FG_ENTRY_GET_FLIP_STATUS };
+    h[n++] = (struct data_fg_slot){ base + p->vo_set_flip_rate_got_rva, g_syms.fn_set_flip_rate, code + FG_ENTRY_SET_FLIP_RATE };
+    h[n++] = (struct data_fg_slot){ base + p->agc_submit_dcb_got_rva, g_syms.fn_submit_dcb, code + FG_ENTRY_SUBMIT_DCB };
+    h[n++] = (struct data_fg_slot){ base + p->taa2u_exec_vtable_rva, base + p->taa2u_exec_rva, code + FG_ENTRY_TAA2U_EXEC };
     sf = find_import(base, g_syms.fn_dcb_set_flip);
     if (sf)
-        h[n++] = (struct hook){ sf, g_syms.fn_dcb_set_flip, code + FG_ENTRY_DCB_SET_FLIP };
+        h[n++] = (struct data_fg_slot){ sf, g_syms.fn_dcb_set_flip, code + FG_ENTRY_DCB_SET_FLIP };
     g.setflip_ok = sf != 0u;
 
     logmsg("INFO", "data_fg: code at 0x%x, tables at 0x%x, %u hooks%s", (unsigned)(code - base),
@@ -599,7 +594,7 @@ static uint64_t setflip_va(const struct fg_rt_ctx *c) {
 
 static void late_setflip(uint32_t pid, uint64_t base, const struct fg_rt_ctx *c) {
     uint64_t fn, slot = 0, back = 0;
-    struct hook h;
+    struct data_fg_slot h;
     int stored = 0;
     if (g.setflip_ok || g.late_tries >= LATE_TRIES || !c->fg_buf_va)
         return;
@@ -610,7 +605,7 @@ static void late_setflip(uint32_t pid, uint64_t base, const struct fg_rt_ctx *c)
     if (fn && read_got(pid, base) && (slot = find_import(base, fn)) != 0u) {
         stored = !proc_write(pid, setflip_va(c), (const uint8_t *)&fn, 8u) &&
                  !read64(pid, setflip_va(c), &back) && back == fn;
-        h = (struct hook){ slot, fn, code_page(base) + FG_ENTRY_DCB_SET_FLIP };
+        h = (struct data_fg_slot){ slot, fn, code_page(base) + FG_ENTRY_DCB_SET_FLIP };
         g.setflip_ok = stored && swap_slots(pid, &h, 1u);
     }
     if (g.setflip_ok)
@@ -722,8 +717,9 @@ static void watch(uint32_t pid, uint64_t base, unsigned long now) {
         summary(pid, &c);
     }
     if (MEASURE && g.st == DATA_FG_ACTIVE && g.installed && g.setflip_ok) {
-        const struct data_probe_target t = { pid, base, base + vt_profile_get()->fg_rt_ctx_rva,
-                                             code_page(base) + PROBE_OFF, g_syms.fn_submit_dcb };
+        const uint64_t code = code_page(base);
+        const struct data_probe_target t = { pid, base, base + vt_profile_get()->fg_rt_ctx_rva, code + PROBE_OFF,
+                                             code + FG_ENTRY_SUBMIT_DCB, code + FG_ENTRY_DCB_SET_FLIP };
         data_probe_tick(&t, now);
     }
 }

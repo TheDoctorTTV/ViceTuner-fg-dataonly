@@ -93,6 +93,7 @@ int data_fg_complete(void);
 int      data_fg_read_imports(uint32_t pid, uint64_t base);
 uint64_t data_fg_import_at(unsigned i);
 uint64_t data_fg_import_slot(uint64_t base, uint64_t fn);
-int      data_fg_swap_import(uint32_t pid, uint64_t slot, uint64_t from, uint64_t to);
+struct data_fg_slot { uint64_t slot, from, to; };
+int      data_fg_swap_imports(uint32_t pid, const struct data_fg_slot *h, unsigned n); /* all or none */
 
 #endif /* VT_DATA_FG_H */
